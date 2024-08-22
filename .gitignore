@@ -1,0 +1,4 @@
+__pycache__
+*.nsys-rep
+*.sqlite
+build
