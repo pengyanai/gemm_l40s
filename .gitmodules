@@ -1,0 +1,3 @@
+[submodule "gemm_l40s/csrc/cutlass-3.5.0"]
+	path = gemm_l40s/csrc/cutlass-3.5.0
+	url = https://github.com/NVIDIA/CUTLASS.git
