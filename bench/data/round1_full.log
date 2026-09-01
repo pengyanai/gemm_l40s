@@ -1,0 +1,334 @@
+[build] 0s arch=8.9
+[gpu] NVIDIA L40S SMs=142 L2=96MB torch=2.11.0+cu129
+[variants]
+   0 orig_128x192x32_s3_f16acc    tile=128x192x32 stages=3 threads=128 smem=60KB regs=216 lmem=0B ctas/SM=1
+   1 128x192x32_s3_f32acc         tile=128x192x32 stages=3 threads=128 smem=60KB regs=255 lmem=256B ctas/SM=1
+   2 128x128x32_s3_f16acc         tile=128x128x32 stages=3 threads=128 smem=48KB regs=164 lmem=0B ctas/SM=2
+   3 128x128x32_s4_f16acc         tile=128x128x32 stages=4 threads=128 smem=64KB regs=164 lmem=0B ctas/SM=1
+   4 128x256x32_s3_f16acc         tile=128x256x32 stages=3 threads=128 smem=72KB regs=254 lmem=0B ctas/SM=1
+   5 128x192x32_s4_f16acc         tile=128x192x32 stages=4 threads=128 smem=80KB regs=216 lmem=0B ctas/SM=1
+   6 256x128x32_s3_f16acc         tile=256x128x32 stages=3 threads=128 smem=72KB regs=254 lmem=0B ctas/SM=1
+   7 128x96x32_s3_f16acc          tile=128x96x32 stages=3 threads=128 smem=42KB regs=128 lmem=0B ctas/SM=2
+   8 64x192x32_s4_f16acc          tile=64x192x32 stages=4 threads=128 smem=64KB regs=142 lmem=0B ctas/SM=1
+   9 128x128x32_s3_f32acc         tile=128x128x32 stages=3 threads=128 smem=48KB regs=228 lmem=0B ctas/SM=2
+  10 128x192x32_s2_f16acc         tile=128x192x32 stages=2 threads=128 smem=40KB regs=216 lmem=0B ctas/SM=2
+  11 128x256x32_s2_f16acc         tile=128x256x32 stages=2 threads=128 smem=48KB regs=254 lmem=0B ctas/SM=2
+
+=== M=1024 N=3072 K=3072  (19.3 GFLOP) ===
+/usr/local/lib/python3.12/dist-packages/torch/profiler/profiler.py:224: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
+  _warn_once(
+  cublas_f32acc                     127.8us (min   125.8)  151.3 TFLOPS cold=   124.7us maxerr=9.892e-04 relerr=1.77e-04  ['ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_64x3_tn']
+  cublas_f16acc                     116.5us (min   113.7)  165.9 TFLOPS cold=   127.1us maxerr=1.185e-02 relerr=6.49e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc       89.8us (min    86.0)  215.3 TFLOPS cold=   116.0us maxerr=1.973e-02 relerr=6.95e-03 ctas= 128 waves=0.90 
+  v1:128x192x32_s3_f32acc           209.6us (min   207.8)   92.2 TFLOPS cold=   219.6us maxerr=9.892e-04 relerr=1.77e-04 ctas= 128 waves=0.90 
+  v2:128x128x32_s3_f16acc           115.3us (min   112.3)  167.7 TFLOPS cold=   128.8us maxerr=1.973e-02 relerr=6.95e-03 ctas= 192 waves=0.68 
+  v3:128x128x32_s4_f16acc           117.6us (min   115.7)  164.3 TFLOPS cold=   127.1us maxerr=1.973e-02 relerr=6.95e-03 ctas= 192 waves=1.35 
+  v4:128x256x32_s3_f16acc           100.5us (min    99.9)  192.4 TFLOPS cold=   121.3us maxerr=1.973e-02 relerr=6.95e-03 ctas=  96 waves=0.68 
+  v5:128x192x32_s4_f16acc            89.8us (min    85.8)  215.2 TFLOPS cold=    95.4us maxerr=1.973e-02 relerr=6.95e-03 ctas= 128 waves=0.90 
+  v6:256x128x32_s3_f16acc           100.0us (min    99.2)  193.3 TFLOPS cold=   121.1us maxerr=1.973e-02 relerr=6.95e-03 ctas=  96 waves=0.68 
+  v7:128x96x32_s3_f16acc             98.8us (min    95.8)  195.7 TFLOPS cold=   122.2us maxerr=1.973e-02 relerr=6.95e-03 ctas= 256 waves=0.90 
+  v8:64x192x32_s4_f16acc            109.8us (min   106.8)  176.0 TFLOPS cold=   123.0us maxerr=1.973e-02 relerr=6.95e-03 ctas= 256 waves=1.80 
+  v9:128x128x32_s3_f32acc           123.4us (min   120.0)  156.7 TFLOPS cold=   130.9us maxerr=9.892e-04 relerr=1.77e-04 ctas= 192 waves=0.68 
+  v10:128x192x32_s2_f16acc          101.7us (min    98.8)  190.0 TFLOPS cold=   129.2us maxerr=1.973e-02 relerr=6.95e-03 ctas= 128 waves=0.45 
+  v11:128x256x32_s2_f16acc          120.2us (min   118.2)  160.7 TFLOPS cold=   141.8us maxerr=1.973e-02 relerr=6.95e-03 ctas=  96 waves=0.34 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=256 N=3072 K=3072  (4.8 GFLOP) ===
+  cublas_f32acc                      42.7us (min    42.0)  113.1 TFLOPS cold=    49.6us maxerr=9.823e-04 relerr=1.77e-04  ['ampere_fp16_s16816gemm_fp16_128x64_ldg8_f2f_stages_64x4_tn']
+  cublas_f16acc                      42.8us (min    42.2)  112.9 TFLOPS cold=    54.1us maxerr=2.222e-02 relerr=6.94e-03  ['ampere_h16816gemm_128x64_ldg8_stages_64x3_tn']
+  v0:orig_128x192x32_s3_f16acc       72.0us (min    71.6)   67.1 TFLOPS cold=   107.5us maxerr=2.222e-02 relerr=6.94e-03 ctas=  32 waves=0.23 
+  v1:128x192x32_s3_f32acc           114.7us (min   114.3)   42.1 TFLOPS cold=   130.2us maxerr=9.823e-04 relerr=1.77e-04 ctas=  32 waves=0.23 
+  v2:128x128x32_s3_f16acc            52.2us (min    51.7)   92.6 TFLOPS cold=    99.8us maxerr=2.222e-02 relerr=6.94e-03 ctas=  48 waves=0.17 
+  v3:128x128x32_s4_f16acc            51.2us (min    50.8)   94.4 TFLOPS cold=    66.8us maxerr=2.222e-02 relerr=6.94e-03 ctas=  48 waves=0.34 
+  v4:128x256x32_s3_f16acc            91.7us (min    91.2)   52.7 TFLOPS cold=   118.2us maxerr=2.222e-02 relerr=6.94e-03 ctas=  24 waves=0.17 
+  v5:128x192x32_s4_f16acc            71.4us (min    70.9)   67.7 TFLOPS cold=    83.0us maxerr=2.222e-02 relerr=6.94e-03 ctas=  32 waves=0.23 
+  v6:256x128x32_s3_f16acc            91.6us (min    91.1)   52.7 TFLOPS cold=   114.9us maxerr=2.222e-02 relerr=6.94e-03 ctas=  24 waves=0.17 
+  v7:128x96x32_s3_f16acc             41.3us (min    40.8)  117.0 TFLOPS cold=    96.6us maxerr=2.222e-02 relerr=6.94e-03 ctas=  64 waves=0.23 
+  v8:64x192x32_s4_f16acc             43.6us (min    43.1)  110.7 TFLOPS cold=    62.7us maxerr=2.222e-02 relerr=6.94e-03 ctas=  64 waves=0.45 
+  v9:128x128x32_s3_f32acc            52.3us (min    51.9)   92.5 TFLOPS cold=   100.0us maxerr=9.823e-04 relerr=1.77e-04 ctas=  48 waves=0.17 
+  v10:128x192x32_s2_f16acc           89.5us (min    86.8)   54.0 TFLOPS cold=   123.1us maxerr=2.222e-02 relerr=6.94e-03 ctas=  32 waves=0.11 
+  v11:128x256x32_s2_f16acc          114.4us (min   111.1)   42.2 TFLOPS cold=   137.3us maxerr=2.222e-02 relerr=6.94e-03 ctas=  24 waves=0.08 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=512 N=3072 K=3072  (9.7 GFLOP) ===
+  cublas_f32acc                      70.0us (min    68.1)  138.1 TFLOPS cold=    68.1us maxerr=9.837e-04 relerr=1.77e-04  ['ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_64x3_tn']
+  cublas_f16acc                      83.0us (min    77.7)  116.5 TFLOPS cold=    95.5us maxerr=1.089e-02 relerr=6.56e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc       73.1us (min    72.6)  132.2 TFLOPS cold=   104.6us maxerr=1.809e-02 relerr=6.98e-03 ctas=  64 waves=0.45 
+  v1:128x192x32_s3_f32acc           116.5us (min   116.0)   82.9 TFLOPS cold=   134.0us maxerr=9.837e-04 relerr=1.77e-04 ctas=  64 waves=0.45 
+  v2:128x128x32_s3_f16acc            54.8us (min    54.1)  176.2 TFLOPS cold=    97.3us maxerr=1.809e-02 relerr=6.98e-03 ctas=  96 waves=0.34 
+  v3:128x128x32_s4_f16acc            54.4us (min    53.4)  177.8 TFLOPS cold=    69.4us maxerr=1.809e-02 relerr=6.98e-03 ctas=  96 waves=0.68 
+  v4:128x256x32_s3_f16acc            92.3us (min    91.8)  104.7 TFLOPS cold=   116.3us maxerr=1.809e-02 relerr=6.98e-03 ctas=  48 waves=0.34 
+  v5:128x192x32_s4_f16acc            72.4us (min    71.6)  133.5 TFLOPS cold=    82.3us maxerr=1.809e-02 relerr=6.98e-03 ctas=  64 waves=0.45 
+  v6:256x128x32_s3_f16acc            92.2us (min    91.7)  104.8 TFLOPS cold=   115.1us maxerr=1.809e-02 relerr=6.98e-03 ctas=  48 waves=0.34 
+  v7:128x96x32_s3_f16acc             55.9us (min    51.9)  172.8 TFLOPS cold=    97.0us maxerr=1.809e-02 relerr=6.98e-03 ctas= 128 waves=0.45 
+  v8:64x192x32_s4_f16acc             66.9us (min    62.8)  144.4 TFLOPS cold=    70.2us maxerr=1.809e-02 relerr=6.98e-03 ctas= 128 waves=0.90 
+  v9:128x128x32_s3_f32acc            64.5us (min    60.4)  149.8 TFLOPS cold=    97.6us maxerr=9.837e-04 relerr=1.77e-04 ctas=  96 waves=0.34 
+  v10:128x192x32_s2_f16acc           96.2us (min    93.5)  100.5 TFLOPS cold=   122.2us maxerr=1.809e-02 relerr=6.98e-03 ctas=  64 waves=0.23 
+  v11:128x256x32_s2_f16acc          119.3us (min   117.4)   81.0 TFLOPS cold=   138.5us maxerr=1.809e-02 relerr=6.98e-03 ctas=  48 waves=0.17 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=2048 N=3072 K=3072  (38.7 GFLOP) ===
+  cublas_f32acc                     218.6us (min   215.9)  176.8 TFLOPS cold=   230.3us maxerr=9.840e-04 relerr=1.77e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                     212.9us (min   209.8)  181.5 TFLOPS cold=   237.4us maxerr=1.075e-02 relerr=6.49e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      176.1us (min   174.4)  219.5 TFLOPS cold=   200.1us maxerr=2.172e-02 relerr=6.93e-03 ctas= 256 waves=1.80 
+  v1:128x192x32_s3_f32acc           416.4us (min   404.5)   92.8 TFLOPS cold=   415.1us maxerr=9.840e-04 relerr=1.77e-04 ctas= 256 waves=1.80 
+  v2:128x128x32_s3_f16acc           179.1us (min   175.1)  215.9 TFLOPS cold=   200.7us maxerr=2.172e-02 relerr=6.93e-03 ctas= 384 waves=1.35 
+  v3:128x128x32_s4_f16acc           187.4us (min   185.5)  206.2 TFLOPS cold=   201.2us maxerr=2.172e-02 relerr=6.93e-03 ctas= 384 waves=2.70 
+  v4:128x256x32_s3_f16acc           224.5us (min   217.6)  172.2 TFLOPS cold=   236.1us maxerr=2.172e-02 relerr=6.93e-03 ctas= 192 waves=1.35 
+  v5:128x192x32_s4_f16acc           168.0us (min   166.4)  230.0 TFLOPS cold=   190.3us maxerr=2.172e-02 relerr=6.93e-03 ctas= 256 waves=1.80 
+  v6:256x128x32_s3_f16acc           218.9us (min   216.4)  176.6 TFLOPS cold=   234.3us maxerr=2.172e-02 relerr=6.93e-03 ctas= 192 waves=1.35 
+  v7:128x96x32_s3_f16acc            194.7us (min   187.7)  198.5 TFLOPS cold=   218.3us maxerr=2.172e-02 relerr=6.93e-03 ctas= 512 waves=1.80 
+  v8:64x192x32_s4_f16acc            220.2us (min   215.2)  175.5 TFLOPS cold=   239.9us maxerr=2.172e-02 relerr=6.93e-03 ctas= 512 waves=3.61 
+  v9:128x128x32_s3_f32acc           193.5us (min   190.5)  199.8 TFLOPS cold=   211.6us maxerr=9.840e-04 relerr=1.77e-04 ctas= 384 waves=1.35 
+  v10:128x192x32_s2_f16acc          190.0us (min   186.3)  203.5 TFLOPS cold=   204.5us maxerr=2.172e-02 relerr=6.93e-03 ctas= 256 waves=0.90 
+  v11:128x256x32_s2_f16acc          222.4us (min   217.3)  173.8 TFLOPS cold=   220.6us maxerr=2.172e-02 relerr=6.93e-03 ctas= 192 waves=0.68 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=4096 N=3072 K=3072  (77.3 GFLOP) ===
+  cublas_f32acc                     335.3us (min   328.8)  230.5 TFLOPS cold=   385.0us maxerr=9.885e-04 relerr=1.77e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                     406.2us (min   397.4)  190.3 TFLOPS cold=   449.4us maxerr=2.054e-02 relerr=6.96e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      365.1us (min   352.4)  211.7 TFLOPS cold=   391.8us maxerr=2.054e-02 relerr=6.96e-03 ctas= 512 waves=3.61 
+  v1:128x192x32_s3_f32acc           813.9us (min   790.1)   95.0 TFLOPS cold=   802.9us maxerr=9.885e-04 relerr=1.77e-04 ctas= 512 waves=3.61 
+  v2:128x128x32_s3_f16acc           363.3us (min   343.4)  212.8 TFLOPS cold=   406.5us maxerr=2.054e-02 relerr=6.96e-03 ctas= 768 waves=2.70 
+  v3:128x128x32_s4_f16acc           369.4us (min   361.4)  209.3 TFLOPS cold=   410.3us maxerr=2.054e-02 relerr=6.96e-03 ctas= 768 waves=5.41 
+  v4:128x256x32_s3_f16acc           344.1us (min   338.8)  224.7 TFLOPS cold=   369.0us maxerr=2.054e-02 relerr=6.96e-03 ctas= 384 waves=2.70 
+  v5:128x192x32_s4_f16acc           342.7us (min   337.1)  225.6 TFLOPS cold=   374.1us maxerr=2.054e-02 relerr=6.96e-03 ctas= 512 waves=3.61 
+  v6:256x128x32_s3_f16acc           337.7us (min   333.2)  228.9 TFLOPS cold=   369.3us maxerr=2.054e-02 relerr=6.96e-03 ctas= 384 waves=2.70 
+  v7:128x96x32_s3_f16acc            385.2us (min   374.3)  200.7 TFLOPS cold=   432.9us maxerr=2.054e-02 relerr=6.96e-03 ctas=1024 waves=3.61 
+  v8:64x192x32_s4_f16acc            423.1us (min   411.9)  182.7 TFLOPS cold=   457.9us maxerr=2.054e-02 relerr=6.96e-03 ctas=1024 waves=7.21 
+  v9:128x128x32_s3_f32acc           384.7us (min   378.8)  200.9 TFLOPS cold=   423.8us maxerr=9.885e-04 relerr=1.77e-04 ctas= 768 waves=2.70 
+  v10:128x192x32_s2_f16acc          366.3us (min   355.4)  211.0 TFLOPS cold=   381.5us maxerr=2.054e-02 relerr=6.96e-03 ctas= 512 waves=1.80 
+  v11:128x256x32_s2_f16acc          346.1us (min   340.2)  223.4 TFLOPS cold=   375.6us maxerr=2.054e-02 relerr=6.96e-03 ctas= 384 waves=1.35 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=8192 N=3072 K=3072  (154.6 GFLOP) ===
+  cublas_f32acc                     796.0us (min   714.4)  194.3 TFLOPS cold=   812.2us maxerr=9.935e-04 relerr=1.77e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                     931.0us (min   817.6)  166.1 TFLOPS cold=   882.0us maxerr=2.196e-02 relerr=6.95e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      797.4us (min   755.9)  193.9 TFLOPS cold=   770.9us maxerr=2.196e-02 relerr=6.95e-03 ctas=1024 waves=7.21 
+  v1:128x192x32_s3_f32acc          1603.6us (min  1575.3)   96.4 TFLOPS cold=  1577.6us maxerr=9.935e-04 relerr=1.77e-04 ctas=1024 waves=7.21 
+  v2:128x128x32_s3_f16acc           853.5us (min   710.2)  181.2 TFLOPS cold=   846.7us maxerr=2.196e-02 relerr=6.95e-03 ctas=1536 waves=5.41 
+  v3:128x128x32_s4_f16acc           833.9us (min   749.0)  185.4 TFLOPS cold=   834.9us maxerr=2.196e-02 relerr=6.95e-03 ctas=1536 waves=10.82 
+  v4:128x256x32_s3_f16acc           755.5us (min   721.3)  204.7 TFLOPS cold=   754.5us maxerr=2.196e-02 relerr=6.95e-03 ctas= 768 waves=5.41 
+  v5:128x192x32_s4_f16acc           807.7us (min   730.3)  191.4 TFLOPS cold=   808.0us maxerr=2.196e-02 relerr=6.95e-03 ctas=1024 waves=7.21 
+  v6:256x128x32_s3_f16acc           731.5us (min   714.0)  211.4 TFLOPS cold=   749.6us maxerr=2.196e-02 relerr=6.95e-03 ctas= 768 waves=5.41 
+  v7:128x96x32_s3_f16acc            891.0us (min   789.5)  173.5 TFLOPS cold=   918.8us maxerr=2.196e-02 relerr=6.95e-03 ctas=2048 waves=7.21 
+  v8:64x192x32_s4_f16acc            949.4us (min   859.0)  162.9 TFLOPS cold=   958.8us maxerr=2.196e-02 relerr=6.95e-03 ctas=2048 waves=14.42 
+  v9:128x128x32_s3_f32acc           850.4us (min   782.8)  181.8 TFLOPS cold=   865.7us maxerr=9.935e-04 relerr=1.77e-04 ctas=1536 waves=5.41 
+  v10:128x192x32_s2_f16acc          822.5us (min   791.3)  188.0 TFLOPS cold=   772.0us maxerr=2.196e-02 relerr=6.95e-03 ctas=1024 waves=3.61 
+  v11:128x256x32_s2_f16acc          748.8us (min   720.7)  206.5 TFLOPS cold=   748.6us maxerr=2.196e-02 relerr=6.95e-03 ctas= 768 waves=2.70 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=1024 N=6144 K=3072  (38.7 GFLOP) ===
+  cublas_f32acc                     225.0us (min   221.7)  171.8 TFLOPS cold=   232.9us maxerr=9.894e-04 relerr=1.77e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                     210.9us (min   207.0)  183.2 TFLOPS cold=   233.6us maxerr=1.460e-02 relerr=6.49e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      172.2us (min   168.9)  224.4 TFLOPS cold=   197.2us maxerr=2.172e-02 relerr=6.94e-03 ctas= 256 waves=1.80 
+  v1:128x192x32_s3_f32acc           414.7us (min   404.5)   93.2 TFLOPS cold=   418.9us maxerr=9.894e-04 relerr=1.77e-04 ctas= 256 waves=1.80 
+  v2:128x128x32_s3_f16acc           184.2us (min   177.2)  209.8 TFLOPS cold=   208.8us maxerr=2.172e-02 relerr=6.94e-03 ctas= 384 waves=1.35 
+  v3:128x128x32_s4_f16acc           188.2us (min   185.5)  205.4 TFLOPS cold=   218.9us maxerr=2.172e-02 relerr=6.94e-03 ctas= 384 waves=2.70 
+  v4:128x256x32_s3_f16acc           224.9us (min   219.8)  171.9 TFLOPS cold=   236.6us maxerr=2.172e-02 relerr=6.94e-03 ctas= 192 waves=1.35 
+  v5:128x192x32_s4_f16acc           171.9us (min   170.3)  224.8 TFLOPS cold=   193.1us maxerr=2.172e-02 relerr=6.94e-03 ctas= 256 waves=1.80 
+  v6:256x128x32_s3_f16acc           221.0us (min   217.5)  174.9 TFLOPS cold=   234.6us maxerr=2.172e-02 relerr=6.94e-03 ctas= 192 waves=1.35 
+  v7:128x96x32_s3_f16acc            193.3us (min   188.9)  200.0 TFLOPS cold=   224.8us maxerr=2.172e-02 relerr=6.94e-03 ctas= 512 waves=1.80 
+  v8:64x192x32_s4_f16acc            223.4us (min   217.0)  173.0 TFLOPS cold=   251.3us maxerr=2.172e-02 relerr=6.94e-03 ctas= 512 waves=3.61 
+  v9:128x128x32_s3_f32acc           196.4us (min   193.0)  196.8 TFLOPS cold=   217.3us maxerr=9.894e-04 relerr=1.77e-04 ctas= 384 waves=1.35 
+  v10:128x192x32_s2_f16acc          190.1us (min   186.8)  203.3 TFLOPS cold=   206.8us maxerr=2.172e-02 relerr=6.94e-03 ctas= 256 waves=0.90 
+  v11:128x256x32_s2_f16acc          221.9us (min   217.8)  174.2 TFLOPS cold=   226.5us maxerr=2.172e-02 relerr=6.94e-03 ctas= 192 waves=0.68 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=1024 N=3072 K=6144  (38.7 GFLOP) ===
+  cublas_f32acc                     198.2us (min   195.0)  195.0 TFLOPS cold=   215.0us maxerr=1.006e-03 relerr=1.83e-04  ['ampere_fp16_s16816gemm_fp16_256x128_ldg8_f2f_stages_32x3_tn']
+  cublas_f16acc                     214.6us (min   210.3)  180.2 TFLOPS cold=   253.3us maxerr=1.369e-02 relerr=7.82e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      176.7us (min   174.1)  218.8 TFLOPS cold=   209.3us maxerr=3.909e-02 relerr=1.03e-02 ctas= 128 waves=0.90 
+  v1:128x192x32_s3_f32acc           427.1us (min   414.7)   90.5 TFLOPS cold=   425.6us maxerr=1.006e-03 relerr=1.83e-04 ctas= 128 waves=0.90 
+  v2:128x128x32_s3_f16acc           216.9us (min   213.9)  178.2 TFLOPS cold=   244.3us maxerr=3.909e-02 relerr=1.03e-02 ctas= 192 waves=0.68 
+  v3:128x128x32_s4_f16acc           226.0us (min   221.1)  171.0 TFLOPS cold=   250.2us maxerr=3.909e-02 relerr=1.03e-02 ctas= 192 waves=1.35 
+  v4:128x256x32_s3_f16acc           192.7us (min   191.7)  200.6 TFLOPS cold=   217.5us maxerr=3.909e-02 relerr=1.03e-02 ctas=  96 waves=0.68 
+  v5:128x192x32_s4_f16acc           168.2us (min   165.1)  229.8 TFLOPS cold=   193.0us maxerr=3.909e-02 relerr=1.03e-02 ctas= 128 waves=0.90 
+  v6:256x128x32_s3_f16acc           200.7us (min   196.8)  192.6 TFLOPS cold=   218.0us maxerr=3.909e-02 relerr=1.03e-02 ctas=  96 waves=0.68 
+  v7:128x96x32_s3_f16acc            186.3us (min   182.5)  207.5 TFLOPS cold=   224.3us maxerr=3.909e-02 relerr=1.03e-02 ctas= 256 waves=0.90 
+  v8:64x192x32_s4_f16acc            217.3us (min   213.5)  177.9 TFLOPS cold=   242.2us maxerr=3.909e-02 relerr=1.03e-02 ctas= 256 waves=1.80 
+  v9:128x128x32_s3_f32acc           238.9us (min   235.6)  161.8 TFLOPS cold=   256.1us maxerr=1.006e-03 relerr=1.83e-04 ctas= 192 waves=0.68 
+  v10:128x192x32_s2_f16acc          194.5us (min   191.4)  198.7 TFLOPS cold=   227.7us maxerr=3.909e-02 relerr=1.03e-02 ctas= 128 waves=0.45 
+  v11:128x256x32_s2_f16acc          234.3us (min   226.3)  165.0 TFLOPS cold=   254.7us maxerr=3.909e-02 relerr=1.03e-02 ctas=  96 waves=0.34 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=1024 N=3072 K=12288  (77.3 GFLOP) ===
+  cublas_f32acc                     375.1us (min   368.1)  206.1 TFLOPS cold=   436.2us maxerr=3.978e-03 relerr=7.87e-04  ['ampere_fp16_s16816gemm_fp16_256x128_ldg8_f2f_stages_32x3_tn']
+  cublas_f16acc                     446.9us (min   427.3)  173.0 TFLOPS cold=   501.9us maxerr=2.072e-02 relerr=1.06e-02  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      402.1us (min   387.0)  192.2 TFLOPS cold=   430.6us maxerr=7.467e-02 relerr=1.53e-02 ctas= 128 waves=0.90 
+  v1:128x192x32_s3_f32acc           862.4us (min   836.6)   89.6 TFLOPS cold=   842.1us maxerr=2.040e-03 relerr=1.97e-04 ctas= 128 waves=0.90 
+  v2:128x128x32_s3_f16acc           464.2us (min   441.8)  166.5 TFLOPS cold=   466.1us maxerr=7.467e-02 relerr=1.53e-02 ctas= 192 waves=0.68 
+  v3:128x128x32_s4_f16acc           470.0us (min   455.6)  164.5 TFLOPS cold=   509.6us maxerr=7.467e-02 relerr=1.53e-02 ctas= 192 waves=1.35 
+  v4:128x256x32_s3_f16acc           404.4us (min   402.6)  191.2 TFLOPS cold=   437.1us maxerr=7.467e-02 relerr=1.53e-02 ctas=  96 waves=0.68 
+  v5:128x192x32_s4_f16acc           361.0us (min   353.8)  214.1 TFLOPS cold=   391.6us maxerr=7.467e-02 relerr=1.53e-02 ctas= 128 waves=0.90 
+  v6:256x128x32_s3_f16acc           431.3us (min   419.6)  179.3 TFLOPS cold=   439.3us maxerr=7.467e-02 relerr=1.53e-02 ctas=  96 waves=0.68 
+  v7:128x96x32_s3_f16acc            415.1us (min   392.5)  186.2 TFLOPS cold=   457.9us maxerr=7.467e-02 relerr=1.53e-02 ctas= 256 waves=0.90 
+  v8:64x192x32_s4_f16acc            465.5us (min   443.3)  166.1 TFLOPS cold=   527.8us maxerr=7.467e-02 relerr=1.53e-02 ctas= 256 waves=1.80 
+  v9:128x128x32_s3_f32acc           524.2us (min   499.0)  147.5 TFLOPS cold=   484.1us maxerr=2.040e-03 relerr=1.97e-04 ctas= 192 waves=0.68 
+  v10:128x192x32_s2_f16acc          409.4us (min   396.1)  188.9 TFLOPS cold=   470.7us maxerr=7.467e-02 relerr=1.53e-02 ctas= 128 waves=0.45 
+  v11:128x256x32_s2_f16acc          473.5us (min   468.6)  163.3 TFLOPS cold=   517.4us maxerr=7.467e-02 relerr=1.53e-02 ctas=  96 waves=0.34 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=4096 N=6144 K=6144  (309.2 GFLOP) ===
+  cublas_f32acc                    1664.6us (min  1572.8)  185.8 TFLOPS cold=  1623.1us maxerr=1.898e-03 relerr=1.83e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                    1969.1us (min  1847.3)  157.0 TFLOPS cold=  1925.5us maxerr=2.696e-02 relerr=9.67e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc     1517.5us (min  1487.6)  203.8 TFLOPS cold=  1542.6us maxerr=4.733e-02 relerr=1.03e-02 ctas=1024 waves=7.21 
+  v1:128x192x32_s3_f32acc          3154.3us (min  3137.3)   98.0 TFLOPS cold=  3158.6us maxerr=1.898e-03 relerr=1.83e-04 ctas=1024 waves=7.21 
+  v2:128x128x32_s3_f16acc          1654.3us (min  1429.1)  186.9 TFLOPS cold=  1625.4us maxerr=4.733e-02 relerr=1.03e-02 ctas=1536 waves=5.41 
+  v3:128x128x32_s4_f16acc          1595.4us (min  1545.9)  193.8 TFLOPS cold=  1685.4us maxerr=4.733e-02 relerr=1.03e-02 ctas=1536 waves=10.82 
+  v4:128x256x32_s3_f16acc          1480.7us (min  1456.4)  208.8 TFLOPS cold=  1478.3us maxerr=4.733e-02 relerr=1.03e-02 ctas= 768 waves=5.41 
+  v5:128x192x32_s4_f16acc          1490.5us (min  1437.6)  207.5 TFLOPS cold=  1543.6us maxerr=4.733e-02 relerr=1.03e-02 ctas=1024 waves=7.21 
+  v6:256x128x32_s3_f16acc          1465.1us (min  1440.2)  211.1 TFLOPS cold=  1495.6us maxerr=4.733e-02 relerr=1.03e-02 ctas= 768 waves=5.41 
+  v7:128x96x32_s3_f16acc           1776.6us (min  1687.7)  174.1 TFLOPS cold=  1743.6us maxerr=4.733e-02 relerr=1.03e-02 ctas=2048 waves=7.21 
+  v8:64x192x32_s4_f16acc           1884.3us (min  1846.9)  164.1 TFLOPS cold=  1897.8us maxerr=4.733e-02 relerr=1.03e-02 ctas=2048 waves=14.42 
+  v9:128x128x32_s3_f32acc          1726.0us (min  1605.8)  179.2 TFLOPS cold=  1694.3us maxerr=1.898e-03 relerr=1.83e-04 ctas=1536 waves=5.41 
+  v10:128x192x32_s2_f16acc         1605.8us (min  1519.6)  192.6 TFLOPS cold=  1546.8us maxerr=4.733e-02 relerr=1.03e-02 ctas=1024 waves=3.61 
+  v11:128x256x32_s2_f16acc         1543.4us (min  1466.6)  200.4 TFLOPS cold=  1517.6us maxerr=4.733e-02 relerr=1.03e-02 ctas= 768 waves=2.70 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=8192 N=12288 K=3072  (618.5 GFLOP) ===
+  cublas_f32acc                    3433.5us (min  3342.5)  180.1 TFLOPS cold=  3259.7us maxerr=9.956e-04 relerr=1.77e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                    3935.5us (min  3749.9)  157.2 TFLOPS cold=  3828.5us maxerr=2.411e-02 relerr=6.95e-03  ['ampere_h1688gemm_128x128_ldg8_tn']
+  v0:orig_128x192x32_s3_f16acc     3035.6us (min  3004.2)  203.7 TFLOPS cold=  3022.2us maxerr=2.411e-02 relerr=6.95e-03 ctas=4096 waves=28.85 
+  v1:128x192x32_s3_f32acc          6278.8us (min  6259.3)   98.5 TFLOPS cold=  6318.7us maxerr=9.956e-04 relerr=1.77e-04 ctas=4096 waves=28.85 
+  v2:128x128x32_s3_f16acc          3473.9us (min  3350.4)  178.0 TFLOPS cold=  3392.2us maxerr=2.411e-02 relerr=6.95e-03 ctas=6144 waves=21.63 
+  v3:128x128x32_s4_f16acc          3348.2us (min  3245.7)  184.7 TFLOPS cold=  3350.7us maxerr=2.411e-02 relerr=6.95e-03 ctas=6144 waves=43.27 
+  v4:128x256x32_s3_f16acc          3016.5us (min  2943.2)  205.0 TFLOPS cold=  2970.8us maxerr=2.411e-02 relerr=6.95e-03 ctas=3072 waves=21.63 
+  v5:128x192x32_s4_f16acc          3150.2us (min  3089.6)  196.3 TFLOPS cold=  3121.2us maxerr=2.411e-02 relerr=6.95e-03 ctas=4096 waves=28.85 
+  v6:256x128x32_s3_f16acc          3024.7us (min  2964.7)  204.5 TFLOPS cold=  2925.3us maxerr=2.411e-02 relerr=6.95e-03 ctas=3072 waves=21.63 
+  v7:128x96x32_s3_f16acc           3774.8us (min  3725.9)  163.8 TFLOPS cold=  3642.1us maxerr=2.411e-02 relerr=6.95e-03 ctas=8192 waves=28.85 
+  v8:64x192x32_s4_f16acc           3899.2us (min  3810.0)  158.6 TFLOPS cold=  3926.5us maxerr=2.411e-02 relerr=6.95e-03 ctas=8192 waves=57.69 
+  v9:128x128x32_s3_f32acc          3636.0us (min  3552.3)  170.1 TFLOPS cold=  3502.0us maxerr=9.956e-04 relerr=1.77e-04 ctas=6144 waves=21.63 
+  v10:128x192x32_s2_f16acc         3169.6us (min  3099.4)  195.1 TFLOPS cold=  3156.0us maxerr=2.411e-02 relerr=6.95e-03 ctas=4096 waves=14.42 
+  v11:128x256x32_s2_f16acc         3103.3us (min  3064.2)  199.3 TFLOPS cold=  3017.6us maxerr=2.411e-02 relerr=6.95e-03 ctas=3072 waves=10.82 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+=== M=2048 N=6144 K=6144  (154.6 GFLOP) ===
+  cublas_f32acc                     826.5us (min   707.2)  187.1 TFLOPS cold=   819.0us maxerr=1.319e-03 relerr=1.83e-04  ['void cutlass::Kernel2<cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8>(cutlass_80_tensorop_f16_s16816gemm_relu_f16_256x128_32x3_tn_align8::Params)']
+  cublas_f16acc                     963.5us (min   832.6)  160.5 TFLOPS cold=   972.4us maxerr=2.561e-02 relerr=9.64e-03  ['ampere_h1688gemm_128x128_ldg8_stages_32x1_tn']
+  v0:orig_128x192x32_s3_f16acc      794.0us (min   773.2)  194.7 TFLOPS cold=   811.6us maxerr=4.583e-02 relerr=1.03e-02 ctas= 512 waves=3.61 
+  v1:128x192x32_s3_f32acc          1628.4us (min  1597.6)   95.0 TFLOPS cold=  1624.3us maxerr=1.319e-03 relerr=1.83e-04 ctas= 512 waves=3.61 
+  v2:128x128x32_s3_f16acc           824.2us (min   741.4)  187.6 TFLOPS cold=   861.0us maxerr=4.583e-02 relerr=1.03e-02 ctas= 768 waves=2.70 
+  v3:128x128x32_s4_f16acc           806.2us (min   792.1)  191.8 TFLOPS cold=   876.9us maxerr=4.583e-02 relerr=1.03e-02 ctas= 768 waves=5.41 
+  v4:128x256x32_s3_f16acc           733.6us (min   723.2)  210.8 TFLOPS cold=   765.7us maxerr=4.583e-02 relerr=1.03e-02 ctas= 384 waves=2.70 
+  v5:128x192x32_s4_f16acc           764.2us (min   717.9)  202.3 TFLOPS cold=   784.1us maxerr=4.583e-02 relerr=1.03e-02 ctas= 512 waves=3.61 
+  v6:256x128x32_s3_f16acc           729.9us (min   708.4)  211.8 TFLOPS cold=   806.0us maxerr=4.583e-02 relerr=1.03e-02 ctas= 384 waves=2.70 
+  v7:128x96x32_s3_f16acc            959.2us (min   822.2)  161.2 TFLOPS cold=   964.6us maxerr=4.583e-02 relerr=1.03e-02 ctas=1024 waves=3.61 
+  v8:64x192x32_s4_f16acc            956.4us (min   937.9)  161.7 TFLOPS cold=  1020.7us maxerr=4.583e-02 relerr=1.03e-02 ctas=1024 waves=7.21 
+  v9:128x128x32_s3_f32acc           834.0us (min   814.3)  185.4 TFLOPS cold=   887.0us maxerr=1.319e-03 relerr=1.83e-04 ctas= 768 waves=2.70 
+  v10:128x192x32_s2_f16acc          814.1us (min   790.1)  189.9 TFLOPS cold=   822.2us maxerr=4.583e-02 relerr=1.03e-02 ctas= 512 waves=1.80 
+  v11:128x256x32_s2_f16acc          760.4us (min   745.4)  203.3 TFLOPS cold=   789.0us maxerr=4.583e-02 relerr=1.03e-02 ctas= 384 waves=1.35 
+  triton acc16=False failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+  triton acc16=True failed: at 14:27:
+              ACC16: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = 
+
+[clocks after run]
+clocks.current.sm [MHz], clocks.current.memory [MHz], power.draw [W], temperature.gpu
+2295 MHz, 9000 MHz, 346.11 W, 57
+wrote /tmp/gemm/full89.json

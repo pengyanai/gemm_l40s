@@ -1,0 +1,98 @@
+[build] 0s
+id  config                       smem  regs   lmem  ctas/SM  acc/thr
+0   bf16 128x128x32 s3  4warp     48K   228     0B        2      128
+1   bf16 128x192x32 s3  4warp*    60K   255   256B        1      192 SPILL
+2   bf16 128x256x32 s3  8warp     72K   228     0B        1      128
+3   bf16 256x128x32 s3  8warp     72K   230     0B        1      128
+4   bf16 128x192x32 s3  8warp     60K   180     0B        1       96
+5   bf16 128x256x32 s4  8warp     96K   228     0B        1      128
+6   bf16 128x256x32 s2  8warp     48K   228     0B        1      128
+7   bf16 128x192x32 s4  8warp     80K   178     0B        1       96
+8   bf16 128x128x64 s3  4warp     96K   240     0B        1      128
+9   bf16 128x192x64 s3  8warp    120K   198     0B        0       96
+10  bf16 128x128x32 s3  8warp     48K   128     0B        2       64
+11  bf16 256x128x32 s4  8warp     96K   230     0B        1      128
+12  bf16 64x256x32  s3  8w cb1    60K   138     0B        1       64
+13  fp16 128x192x32 s3  4warp*    60K   216     0B        1      192
+14  fp16 128x256x32 s3  8warp     72K   164     0B        1      128
+15  fp16 128x192x32 s3  8warp     60K   128     0B        1       96
+
+=== 1024x3072x3072 ===
+  cuBLAS bf16                          118.2us  163.5 TF  1.00x
+  v0  bf16 128x128x32 s3  4warp     109.1us  177.2 TF  1.08x maxerr=7.81e-03
+  v1  bf16 128x192x32 s3  4warp*    204.0us   94.8 TF  0.58x maxerr=7.81e-03
+  v2  bf16 128x256x32 s3  8warp      97.5us  198.3 TF  1.21x maxerr=7.81e-03
+  v3  bf16 256x128x32 s3  8warp      97.4us  198.4 TF  1.21x maxerr=7.81e-03
+  v4  bf16 128x192x32 s3  8warp      86.3us  224.1 TF  1.37x maxerr=7.81e-03
+  v5  bf16 128x256x32 s4  8warp      96.5us  200.3 TF  1.23x maxerr=7.81e-03
+  v6  bf16 128x256x32 s2  8warp      96.7us  200.0 TF  1.22x maxerr=7.81e-03
+  v7  bf16 128x192x32 s4  8warp      87.9us  219.8 TF  1.34x maxerr=7.81e-03
+  v8  bf16 128x128x64 s3  4warp     114.6us  168.7 TF  1.03x maxerr=7.81e-03
+  v9  bf16 128x192x64 s3  8warp  skip (0 CTA/SM: smem/regs too large)
+  v10 bf16 128x128x32 s3  8warp     117.7us  164.2 TF  1.00x maxerr=7.81e-03
+  v11 bf16 256x128x32 s4  8warp     101.9us  189.6 TF  1.16x maxerr=7.81e-03
+  v12 bf16 64x256x32  s3  8w cb1    129.2us  149.6 TF  0.92x maxerr=7.81e-03
+  cuBLAS fp16                          121.4us  159.2 TF  1.00x
+  v13 fp16 128x192x32 s3  4warp*     84.0us  230.2 TF  1.45x maxerr=2.49e-02
+  v14 fp16 128x256x32 s3  8warp      98.2us  196.7 TF  1.24x maxerr=2.49e-02
+  v15 fp16 128x192x32 s3  8warp      89.4us  216.2 TF  1.36x maxerr=2.49e-02
+
+=== 4096x3072x3072 ===
+  cuBLAS bf16                          317.1us  243.8 TF  1.00x
+  v0  bf16 128x128x32 s3  4warp     336.6us  229.7 TF  0.94x maxerr=7.81e-03
+  v1  bf16 128x192x32 s3  4warp*    785.1us   98.5 TF  0.40x maxerr=7.81e-03
+  v2  bf16 128x256x32 s3  8warp     316.7us  244.1 TF  1.00x maxerr=7.81e-03
+  v3  bf16 256x128x32 s3  8warp     333.1us  232.1 TF  0.95x maxerr=7.81e-03
+  v4  bf16 128x192x32 s3  8warp     338.0us  228.7 TF  0.94x maxerr=7.81e-03
+  v5  bf16 128x256x32 s4  8warp     336.4us  229.8 TF  0.94x maxerr=7.81e-03
+  v6  bf16 128x256x32 s2  8warp     334.7us  231.0 TF  0.95x maxerr=7.81e-03
+  v7  bf16 128x192x32 s4  8warp     346.0us  223.4 TF  0.92x maxerr=7.81e-03
+  v8  bf16 128x128x64 s3  4warp     341.1us  226.6 TF  0.93x maxerr=7.81e-03
+  v9  bf16 128x192x64 s3  8warp  skip (0 CTA/SM: smem/regs too large)
+  v10 bf16 128x128x32 s3  8warp     366.3us  211.0 TF  0.87x maxerr=7.81e-03
+  v11 bf16 256x128x32 s4  8warp     351.5us  219.9 TF  0.90x maxerr=7.81e-03
+  v12 bf16 64x256x32  s3  8w cb1    393.6us  196.4 TF  0.81x maxerr=7.81e-03
+  cuBLAS fp16                          363.6us  212.6 TF  1.00x
+  v13 fp16 128x192x32 s3  4warp*    351.1us  220.2 TF  1.04x maxerr=3.07e-02
+  v14 fp16 128x256x32 s3  8warp     349.1us  221.5 TF  1.04x maxerr=3.07e-02
+  v15 fp16 128x192x32 s3  8warp     350.6us  220.5 TF  1.04x maxerr=3.07e-02
+
+=== 4096x6144x6144 ===
+  cuBLAS bf16                         1471.5us  210.2 TF  1.00x
+  v0  bf16 128x128x32 s3  4warp    1550.2us  199.5 TF  0.95x maxerr=1.24e-02
+  v1  bf16 128x192x32 s3  4warp*   2959.8us  104.5 TF  0.50x maxerr=1.24e-02
+  v2  bf16 128x256x32 s3  8warp    1430.5us  216.2 TF  1.03x maxerr=1.24e-02
+  v3  bf16 256x128x32 s3  8warp    1440.9us  214.6 TF  1.02x maxerr=1.24e-02
+  v4  bf16 128x192x32 s3  8warp    1460.8us  211.7 TF  1.01x maxerr=1.24e-02
+  v5  bf16 128x256x32 s4  8warp    1438.9us  214.9 TF  1.02x maxerr=1.24e-02
+  v6  bf16 128x256x32 s2  8warp    1543.9us  200.3 TF  0.95x maxerr=1.24e-02
+  v7  bf16 128x192x32 s4  8warp    1560.8us  198.1 TF  0.94x maxerr=1.24e-02
+  v8  bf16 128x128x64 s3  4warp    1426.7us  216.7 TF  1.03x maxerr=1.24e-02
+  v9  bf16 128x192x64 s3  8warp  skip (0 CTA/SM: smem/regs too large)
+  v10 bf16 128x128x32 s3  8warp    1631.2us  189.6 TF  0.90x maxerr=1.24e-02
+  v11 bf16 256x128x32 s4  8warp    1432.6us  215.9 TF  1.03x maxerr=1.24e-02
+  v12 bf16 64x256x32  s3  8w cb1   1795.6us  172.2 TF  0.82x maxerr=1.24e-02
+  cuBLAS fp16                         1641.0us  188.4 TF  1.00x
+  v13 fp16 128x192x32 s3  4warp*   1484.9us  208.2 TF  1.11x maxerr=5.04e-02
+  v14 fp16 128x256x32 s3  8warp    1478.7us  209.1 TF  1.11x maxerr=5.04e-02
+  v15 fp16 128x192x32 s3  8warp    1568.5us  197.2 TF  1.05x maxerr=5.04e-02
+
+=== 8192x12288x3072 ===
+  cuBLAS bf16                         3054.2us  202.5 TF  1.00x
+  v0  bf16 128x128x32 s3  4warp    3219.1us  192.1 TF  0.95x maxerr=7.82e-03
+  v1  bf16 128x192x32 s3  4warp*   5925.5us  104.4 TF  0.52x maxerr=7.82e-03
+  v2  bf16 128x256x32 s3  8warp    3000.0us  206.2 TF  1.02x maxerr=7.82e-03
+  v3  bf16 256x128x32 s3  8warp    3049.6us  202.8 TF  1.00x maxerr=7.82e-03
+  v4  bf16 128x192x32 s3  8warp    2996.5us  206.4 TF  1.02x maxerr=7.82e-03
+  v5  bf16 128x256x32 s4  8warp    2905.8us  212.8 TF  1.05x maxerr=7.82e-03
+  v6  bf16 128x256x32 s2  8warp    3087.5us  200.3 TF  0.99x maxerr=7.82e-03
+  v7  bf16 128x192x32 s4  8warp    3097.7us  199.7 TF  0.99x maxerr=7.82e-03
+  v8  bf16 128x128x64 s3  4warp    2955.5us  209.3 TF  1.03x maxerr=7.82e-03
+  v9  bf16 128x192x64 s3  8warp  skip (0 CTA/SM: smem/regs too large)
+  v10 bf16 128x128x32 s3  8warp    3460.3us  178.7 TF  0.88x maxerr=7.82e-03
+  v11 bf16 256x128x32 s4  8warp    2950.3us  209.6 TF  1.04x maxerr=7.82e-03
+  v12 bf16 64x256x32  s3  8w cb1   3639.7us  169.9 TF  0.84x maxerr=7.82e-03
+  cuBLAS fp16                         3491.1us  177.2 TF  1.00x
+  v13 fp16 128x192x32 s3  4warp*   3001.9us  206.0 TF  1.16x maxerr=2.70e-02
+  v14 fp16 128x256x32 s3  8warp    3100.9us  199.4 TF  1.13x maxerr=2.70e-02
+  v15 fp16 128x192x32 s3  8warp    3273.5us  188.9 TF  1.07x maxerr=2.70e-02

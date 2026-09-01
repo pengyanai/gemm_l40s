@@ -1,0 +1,115 @@
+########## A. cutlass 4.2.0.0 compat + perf ##########
+[build] 165s arch=8.9 cutlass=/tmp/gemm/cut42/cutlass_library/source tag=c42
+[gpu] SMs=142 torch=2.11.0+cu129
+   0 fp16 orig 128x192s3 f16acc       tile=128x192x32 s=3 smem=60KB regs=216 lmem=0B ctas/SM=1
+   1 fp16 128x192s3 f16acc SWZ8       tile=128x192x32 s=3 smem=60KB regs=216 lmem=0B ctas/SM=1
+   2 fp16 256x128s3 f16acc            tile=256x128x32 s=3 smem=72KB regs=253 lmem=0B ctas/SM=1
+   3 fp16 256x128s3 f16acc SWZ8       tile=256x128x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   4 fp16 128x256s3 f16acc SWZ8       tile=128x256x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   5 fp16 128x256s3 f16acc SWZ4       tile=128x256x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   6 fp16 128x256s3 f16acc SWZ16      tile=128x256x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   7 fp16 128x192s3 f32acc            tile=128x192x32 s=3 smem=60KB regs=255 lmem=256B ctas/SM=1
+   8 bf16 128x192s3 f32acc(only)      tile=128x192x32 s=3 smem=60KB regs=255 lmem=256B ctas/SM=1
+   9 bf16 128x128s3 f32acc(only)      tile=128x128x32 s=3 smem=48KB regs=228 lmem=0B ctas/SM=2
+  10 bf16 256x128s3 f32acc SWZ8       tile=256x128x32 s=3 smem=72KB regs=255 lmem=880B ctas/SM=1
+  11 bf16 128x256s3 f32acc SWZ8       tile=128x256x32 s=3 smem=72KB regs=255 lmem=784B ctas/SM=1
+
+=== M=1024 N=3072 K=3072 ===
+  cublas_fp16                              122.4us  157.9 TFLOPS maxerr=9.89e-04
+  v0  fp16 orig 128x192s3 f16acc           83.9us  230.3 TFLOPS maxerr=1.97e-02
+  v1  fp16 128x192s3 f16acc SWZ8           83.7us  231.0 TFLOPS maxerr=1.97e-02
+  v2  fp16 256x128s3 f16acc                96.3us  200.7 TFLOPS maxerr=1.97e-02
+  v3  fp16 256x128s3 f16acc SWZ8           99.5us  194.3 TFLOPS maxerr=1.97e-02
+  v4  fp16 128x256s3 f16acc SWZ8           99.7us  193.8 TFLOPS maxerr=1.97e-02
+  v5  fp16 128x256s3 f16acc SWZ4           99.1us  195.0 TFLOPS maxerr=1.97e-02
+  v6  fp16 128x256s3 f16acc SWZ16          99.4us  194.4 TFLOPS maxerr=1.97e-02
+  v7  fp16 128x192s3 f32acc               212.6us   90.9 TFLOPS maxerr=9.89e-04
+  cublas_bf16                              118.1us  163.6 TFLOPS maxerr=7.82e-03
+  v8  bf16 128x192s3 f32acc(only)         201.8us   95.8 TFLOPS maxerr=7.82e-03
+  v9  bf16 128x128s3 f32acc(only)         109.0us  177.3 TFLOPS maxerr=7.82e-03
+  v10 bf16 256x128s3 f32acc SWZ8          557.7us   34.7 TFLOPS maxerr=7.82e-03
+  v11 bf16 128x256s3 f32acc SWZ8          478.9us   40.4 TFLOPS maxerr=7.82e-03
+
+=== M=4096 N=3072 K=3072 ===
+  cublas_fp16                              330.1us  234.2 TFLOPS maxerr=9.86e-04
+  v0  fp16 orig 128x192s3 f16acc          319.2us  242.2 TFLOPS maxerr=2.02e-02
+  v1  fp16 128x192s3 f16acc SWZ8          347.3us  222.6 TFLOPS maxerr=2.02e-02
+  v2  fp16 256x128s3 f16acc               340.3us  227.2 TFLOPS maxerr=2.02e-02
+  v3  fp16 256x128s3 f16acc SWZ8          337.4us  229.1 TFLOPS maxerr=2.02e-02
+  v4  fp16 128x256s3 f16acc SWZ8          336.1us  230.0 TFLOPS maxerr=2.02e-02
+  v5  fp16 128x256s3 f16acc SWZ4          336.6us  229.7 TFLOPS maxerr=2.02e-02
+  v6  fp16 128x256s3 f16acc SWZ16         333.9us  231.5 TFLOPS maxerr=2.02e-02
+  v7  fp16 128x192s3 f32acc               798.9us   96.8 TFLOPS maxerr=9.86e-04
+  cublas_bf16                              318.3us  242.9 TFLOPS maxerr=7.82e-03
+  v8  bf16 128x192s3 f32acc(only)         774.6us   99.8 TFLOPS maxerr=7.82e-03
+  v9  bf16 128x128s3 f32acc(only)         336.5us  229.7 TFLOPS maxerr=7.82e-03
+  v10 bf16 256x128s3 f32acc SWZ8         2058.6us   37.6 TFLOPS maxerr=7.82e-03
+  v11 bf16 128x256s3 f32acc SWZ8         1744.7us   44.3 TFLOPS maxerr=7.82e-03
+
+=== M=4096 N=6144 K=6144 ===
+  cublas_fp16                             1642.5us  188.3 TFLOPS maxerr=1.79e-03
+  v0  fp16 orig 128x192s3 f16acc         1477.8us  209.3 TFLOPS maxerr=4.33e-02
+  v1  fp16 128x192s3 f16acc SWZ8         1616.3us  191.3 TFLOPS maxerr=4.33e-02
+  v2  fp16 256x128s3 f16acc              1542.2us  200.5 TFLOPS maxerr=4.33e-02
+  v3  fp16 256x128s3 f16acc SWZ8         1595.3us  193.8 TFLOPS maxerr=4.33e-02
+  v4  fp16 128x256s3 f16acc SWZ8         1501.0us  206.0 TFLOPS maxerr=4.33e-02
+  v5  fp16 128x256s3 f16acc SWZ4         1475.2us  209.6 TFLOPS maxerr=4.33e-02
+  v6  fp16 128x256s3 f16acc SWZ16        1488.5us  207.8 TFLOPS maxerr=4.33e-02
+  v7  fp16 128x192s3 f32acc              3030.4us  102.0 TFLOPS maxerr=1.79e-03
+  cublas_bf16                             1474.8us  209.7 TFLOPS maxerr=1.36e-02
+  v8  bf16 128x192s3 f32acc(only)        2961.1us  104.4 TFLOPS maxerr=1.36e-02
+  v9  bf16 128x128s3 f32acc(only)        1545.8us  200.1 TFLOPS maxerr=1.36e-02
+  v10 bf16 256x128s3 f32acc SWZ8         8350.5us   37.0 TFLOPS maxerr=1.36e-02
+  v11 bf16 128x256s3 f32acc SWZ8         7192.0us   43.0 TFLOPS maxerr=1.36e-02
+########## B. sm_80 (as shipped) vs sm_89 codegen ##########
+[build] 160s arch=8.0 cutlass=/tmp/gemm/cut35/cutlass_library/source tag=c35a80
+[gpu] SMs=142 torch=2.11.0+cu129
+   0 fp16 orig 128x192s3 f16acc       tile=128x192x32 s=3 smem=60KB regs=216 lmem=0B ctas/SM=1
+   1 fp16 128x192s3 f16acc SWZ8       tile=128x192x32 s=3 smem=60KB regs=218 lmem=0B ctas/SM=1
+   2 fp16 256x128s3 f16acc            tile=256x128x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   3 fp16 256x128s3 f16acc SWZ8       tile=256x128x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   4 fp16 128x256s3 f16acc SWZ8       tile=128x256x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   5 fp16 128x256s3 f16acc SWZ4       tile=128x256x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   6 fp16 128x256s3 f16acc SWZ16      tile=128x256x32 s=3 smem=72KB regs=254 lmem=0B ctas/SM=1
+   7 fp16 128x192s3 f32acc            tile=128x192x32 s=3 smem=60KB regs=255 lmem=256B ctas/SM=1
+   8 bf16 128x192s3 f32acc(only)      tile=128x192x32 s=3 smem=60KB regs=255 lmem=256B ctas/SM=1
+   9 bf16 128x128s3 f32acc(only)      tile=128x128x32 s=3 smem=48KB regs=228 lmem=0B ctas/SM=2
+  10 bf16 256x128s3 f32acc SWZ8       tile=256x128x32 s=3 smem=72KB regs=255 lmem=960B ctas/SM=1
+  11 bf16 128x256s3 f32acc SWZ8       tile=128x256x32 s=3 smem=72KB regs=255 lmem=864B ctas/SM=1
+
+=== M=1024 N=3072 K=3072 ===
+  cublas_fp16                              122.4us  157.9 TFLOPS maxerr=9.89e-04
+  v0  fp16 orig 128x192s3 f16acc           84.3us  229.3 TFLOPS maxerr=1.97e-02
+  v1  fp16 128x192s3 f16acc SWZ8           84.2us  229.5 TFLOPS maxerr=1.97e-02
+  v2  fp16 256x128s3 f16acc               100.1us  193.1 TFLOPS maxerr=1.97e-02
+  v3  fp16 256x128s3 f16acc SWZ8           99.8us  193.6 TFLOPS maxerr=1.97e-02
+  v4  fp16 128x256s3 f16acc SWZ8           97.9us  197.3 TFLOPS maxerr=1.97e-02
+  v5  fp16 128x256s3 f16acc SWZ4           98.0us  197.1 TFLOPS maxerr=1.97e-02
+  v6  fp16 128x256s3 f16acc SWZ16          98.3us  196.7 TFLOPS maxerr=1.97e-02
+  v7  fp16 128x192s3 f32acc               206.8us   93.5 TFLOPS maxerr=9.89e-04
+  cublas_bf16                              118.4us  163.2 TFLOPS maxerr=7.82e-03
+  v8  bf16 128x192s3 f32acc(only)         199.2us   97.0 TFLOPS maxerr=7.82e-03
+  v9  bf16 128x128s3 f32acc(only)         109.2us  177.0 TFLOPS maxerr=7.82e-03
+  v10 bf16 256x128s3 f32acc SWZ8          567.1us   34.1 TFLOPS maxerr=7.82e-03
+  v11 bf16 128x256s3 f32acc SWZ8          505.7us   38.2 TFLOPS maxerr=7.82e-03
+
+=== M=4096 N=3072 K=3072 ===
+  cublas_fp16                              328.1us  235.7 TFLOPS maxerr=9.86e-04
+  v0  fp16 orig 128x192s3 f16acc          319.3us  242.1 TFLOPS maxerr=2.02e-02
+  v1  fp16 128x192s3 f16acc SWZ8          334.6us  231.0 TFLOPS maxerr=2.02e-02
+  v2  fp16 256x128s3 f16acc               340.9us  226.8 TFLOPS maxerr=2.02e-02
+  v3  fp16 256x128s3 f16acc SWZ8          337.0us  229.4 TFLOPS maxerr=2.02e-02
+  v4  fp16 128x256s3 f16acc SWZ8          335.5us  230.4 TFLOPS maxerr=2.02e-02
+  v5  fp16 128x256s3 f16acc SWZ4          334.7us  231.0 TFLOPS maxerr=2.02e-02
+  v6  fp16 128x256s3 f16acc SWZ16         336.0us  230.1 TFLOPS maxerr=2.02e-02
+  v7  fp16 128x192s3 f32acc               785.3us   98.4 TFLOPS maxerr=9.86e-04
+  cublas_bf16                              314.9us  245.5 TFLOPS maxerr=7.82e-03
+  v8  bf16 128x192s3 f32acc(only)         776.4us   99.6 TFLOPS maxerr=7.82e-03
+  v9  bf16 128x128s3 f32acc(only)         336.3us  229.9 TFLOPS maxerr=7.82e-03
+  v10 bf16 256x128s3 f32acc SWZ8         2053.7us   37.6 TFLOPS maxerr=7.82e-03
+  v11 bf16 128x256s3 f32acc SWZ8         1835.7us   42.1 TFLOPS maxerr=7.82e-03
+########## C. FP8 ceiling on L40S ##########
+  1024x3072x3072: fp16   125.1us ( 154.5 TF) | fp8    82.5us ( 234.4 TF) | speedup 1.52x
+  4096x3072x3072: fp16   332.3us ( 232.6 TF) | fp8   211.5us ( 365.5 TF) | speedup 1.57x
+  4096x6144x6144: fp16  1433.7us ( 215.7 TF) | fp8   871.8us ( 354.7 TF) | speedup 1.64x
+  8192x12288x3072: fp16  3290.9us ( 187.9 TF) | fp8  1876.8us ( 329.5 TF) | speedup 1.75x

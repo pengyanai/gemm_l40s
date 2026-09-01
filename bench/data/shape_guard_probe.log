@@ -1,0 +1,17 @@
+=== 1. non-divisible shape guard (M/N/K not multiples of 128/192/32) ===
+  M=1000 N=3072 K=3072: ran, maxerr=2.207e-02, elems_off_by>0.5=0/3072000
+  M=1024 N=3000 K=3072: ran, maxerr=4.034e+03, elems_off_by>0.5=73620/3072000
+  M=1024 N=3072 K=3050: EXCEPTION CUDA error: misaligned address
+Search for `cudaErrorMisalignedAddress' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for 
+
+=== 2. FP8 ceiling on this L40S (torch._scaled_mm, e4m3) ===
+Traceback (most recent call last):
+  File "/tmp/gemm/bench/probe_extra.py", line 45, in <module>
+    a16 = torch.randn((M, K), device="cuda", dtype=torch.float16) * 0.1
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+torch.AcceleratorError: CUDA error: misaligned address
+Search for `cudaErrorMisalignedAddress' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.
+CUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.
+For debugging consider passing CUDA_LAUNCH_BLOCKING=1
+Compile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.
+

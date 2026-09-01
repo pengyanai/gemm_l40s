@@ -1,0 +1,21 @@
+triton 3.6.0
+=== 1024x3072x3072 ===
+  cublas_f32acc     122.6us
+  triton_f32acc    159.7us  121.0 TFLOPS maxerr=9.89e-04 cfg=BM: 128, BN: 128, BK: 32, GROUP: 8, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  triton_f16acc    160.5us  120.4 TFLOPS maxerr=1.97e-02 cfg=BM: 128, BN: 128, BK: 32, GROUP: 8, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+=== 256x3072x3072 ===
+  cublas_f32acc      38.6us
+  triton_f32acc     77.7us   62.2 TFLOPS maxerr=9.82e-04 cfg=BM: 64, BN: 64, BK: 64, GROUP: 8, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  triton_f16acc     77.3us   62.5 TFLOPS maxerr=2.22e-02 cfg=BM: 64, BN: 64, BK: 64, GROUP: 8, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+=== 4096x3072x3072 ===
+  cublas_f32acc     329.4us
+  triton_f32acc    409.5us  188.8 TFLOPS maxerr=9.90e-04 cfg=BM: 128, BN: 256, BK: 32, GROUP: 8, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  triton_f16acc    413.5us  187.0 TFLOPS maxerr=2.15e-02 cfg=BM: 128, BN: 128, BK: 32, GROUP: 8, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+=== 4096x6144x6144 ===
+  cublas_f32acc    1570.1us
+  triton_f32acc   1793.7us  172.4 TFLOPS maxerr=1.17e-03 cfg=BM: 128, BN: 256, BK: 32, GROUP: 8, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  triton_f16acc   1827.0us  169.3 TFLOPS maxerr=4.70e-02 cfg=BM: 128, BN: 128, BK: 64, GROUP: 8, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+=== 8192x12288x3072 ===
+  cublas_f32acc    3373.4us
+  triton_f32acc   3810.9us  162.3 TFLOPS maxerr=9.98e-04 cfg=BM: 128, BN: 256, BK: 32, GROUP: 8, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  triton_f16acc   3594.6us  172.1 TFLOPS maxerr=2.53e-02 cfg=BM: 256, BN: 128, BK: 32, GROUP: 8, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
