@@ -1,0 +1,207 @@
+# 三条可以手算的设计定律
+
+把 CuTe GEMM 的调优从"试错"变成"计算"。三条都能在写代码前用纸笔算出来，
+本次 L40S 实测全部对得上。
+
+---
+
+## 定律 1 — Wave 量化：tile 尺寸的选择依据
+
+```
+CTA 总数   = ⌈M / kTileM⌉ × ⌈N / kTileN⌉
+并发容量   = SM_COUNT × ctas_per_sm
+waves      = CTA 总数 / 并发容量
+```
+
+`ctas_per_sm` 由 smem 和寄存器共同决定，用
+`cudaOccupancyMaxActiveBlocksPerMultiprocessor` 直接查，别猜。
+
+### 判据
+
+**让 waves 落在整数的正下方**（0.85~1.00、1.85~2.00、…）。
+`waves = 1.05` 是最差的情况：多出来的 0.05 要占满一整轮，尾波浪费 95%。
+
+```
+效率上界 ≈ waves / ⌈waves⌉
+```
+
+### L40S 上的验证（142 SM）
+
+| shape | tile | CTA | ctas/SM | waves | 效率上界 | 实测 vs cuBLAS |
+|---|---|---|---|---|---|---|
+| 1024×3072×3072 | 128×192 | 128 | 1 | **0.90** | 90% | **1.42×** |
+| 1024×3072×3072 | 128×128 | 192 | 2 | 0.68 | 68% | 1.11× |
+| 4096×3072×3072 | 128×192 | 512 | 1 | 3.61 | 90% | 0.92× |
+| 256×3072×3072 | 128×192 | 32 | 1 | **0.23** | 23% | **0.59×** |
+| 256×3072×3072 | 128×96 | 64 | 2 | 0.23 | — | 1.03× |
+
+`M=256` 那两行说明 waves 不是唯一因素——0.23 wave 时 **78% 的 SM 是空转的**，
+此时 tile 再怎么调都救不回来，要换成 **Split-K / Stream-K** 把 K 维拆开填满 SM（见 ROADMAP）。
+
+### 落地：tile 分发表
+
+候选集用已实测过的 5 个，在 host 侧按 waves 选：
+
+```cpp
+struct TileSpec { int tm, tn, tk, stages, warps, ctas_per_sm; };
+
+static constexpr TileSpec kCandidates[] = {
+    {128,  96, 32, 3, 4, 2},   // 极小 M
+    {128, 128, 32, 4, 4, 1},   // 小 M
+    {128, 192, 32, 3, 4, 1},   // 中 M（1024 附近最优）
+    {128, 256, 32, 3, 4, 1},   // 大 M / 大 N
+    {256, 128, 32, 3, 4, 1},   // 大 M
+};
+
+// 选 waves 最接近"整数正下方"的那个：frac(waves) 最大，且 waves >= 0.8
+static const TileSpec &pick(int M, int N, int sm_count) {
+  const TileSpec *best = &kCandidates[0];
+  double best_score = -1;
+  for (const auto &t : kCandidates) {
+    double w = double(ceil_div(M, t.tm) * ceil_div(N, t.tn)) / (sm_count * t.ctas_per_sm);
+    double score = w / std::ceil(w);          // 效率上界
+    if (w < 0.8) score *= w / 0.8;            // 太少 wave 会让 SM 空转，惩罚
+    if (score > best_score) { best_score = score; best = &t; }
+  }
+  return *best;
+}
+```
+
+实测按 shape 选最优 tile 相对固定 128×192 的收益：
+`M=256` **+74%**、`M=512` **+34%**、`M=4096` **+8%**、`M=8192×N=3072` **+9%**。
+
+---
+
+## 定律 2 — 累加器寄存器：tile 的硬上限
+
+```
+acc/thread      = kTileM × kTileN / kThreadNum
+累加器寄存器数   = acc/thread × (f32 累加 ? 1 : 0.5)     # f16 两个打包进一个 32-bit 寄存器
+```
+
+**硬上限 255 寄存器/线程。** 再加上流水的地址/描述符寄存器（这份 kernel 约 30-90 个），
+实际判据是：
+
+```
+f32 累加：acc/thread > 128  →  几乎必然溢出到 local memory
+f16 累加：acc/thread > 256  →  几乎必然溢出
+```
+
+### L40S 实测对照（`cudaFuncGetAttributes`）
+
+| 配置 | kThreadNum | acc/thread | regs | lmem | 结果 |
+|---|---|---|---|---|---|
+| fp16 128×192 4 warp | 128 | 192 | 216 | 0 | 正常（f16 只占 96 寄存器） |
+| **bf16 128×192 4 warp** | 128 | 192 | **255** | **256 B** | **溢出 → 0.40-0.58× cuBLAS** |
+| **bf16 128×192 8 warp** | **256** | **96** | **180** | 0 | 正常 → 0.94-1.37× cuBLAS |
+| bf16 128×128 4 warp | 128 | 128 | 228 | 0 | 临界但不溢出 |
+| bf16 256×128 4 warp | 128 | 256 | 255 | 880 B | 溢出 |
+| bf16 256×128 8 warp | 256 | 128 | 230 | 0 | 正常 |
+
+### 关键推论
+
+**`kThreadNum` 是设计变量，不是常数。** 原 config 把 warp 网格写死成 `(2,2,1)` = 128 线程，
+于是 tile 面积单方面决定了寄存器压力。放开它之后：
+
+```
+加 warp 数 = 把同样的累加器摊到更多线程上
+           = tile 不变、smem 不变、mma 总量不变，纯降寄存器压力
+```
+
+**但只在会溢出时才用。** 实测：不溢出的场景下加 warp 反而慢 6-9%
+（更多 `__syncthreads()` 参与者 + 每线程指令级并行下降）。
+所以 warp 数应该是 tile 表的第 5 个维度，不是全局默认值。
+
+### 顺带解释了 fp16 的一个现象
+
+`128×192` 配 f32 累加时 `acc/thread=192` 会溢出，实测慢 2.2×。
+这一度看起来像"fp16 累加比 f32 累加快 2×"，其实是溢出惩罚——
+换成两边都不溢出的 128×128 对照，累加位宽只值 **1.06×**（中位，12 个 shape）。
+
+---
+
+## 定律 3 — 线程布局必须由参数推导
+
+config 里两处 copy 的线程布局都写成了同一个字面量：
+
+```cpp
+// L268-272  G2SCopyA
+make_layout(make_shape(Int<32>{}, Int<4>{}), make_stride(Int<4>{}, Int<1>{}))
+// L299-303  S2GCopyC
+make_layout(make_shape(Int<32>{}, Int<4>{}), make_stride(Int<4>{}, Int<1>{}))
+```
+
+**它们的含义完全不同**，只在 `kThreadNum=128 / kTileK=32 / kMmaPM=kMmaPN=32` 这组特定取值下相等：
+
+| | 语义 | 通用形式 |
+|---|---|---|
+| `G2SCopyA` | 覆盖 (kTileM, kTileK) 的 gmem→smem 搬运，每线程 8 个元素（16 B） | `(kThreadNum / (kTileK/8), kTileK/8)` |
+| `S2GCopyC` | 覆盖 epilogue 的 C tile `(kMmaPM, kMmaPN)`，每线程 8 个元素 | `(kMmaPM, kMmaPN/8)` |
+
+### 正确写法（含守卫）
+
+```cpp
+// --- gmem -> smem：线程沿 K 方向按 16B 分，其余分给 M/N ---
+static constexpr int kG2SThrK = kTileK / 8;                    // 每线程 8 个元素 = 16 B
+static constexpr int kG2SThrM = kThreadNum / kG2SThrK;
+static_assert(kG2SThrM * kG2SThrK == kThreadNum,
+              "G2S thread layout must cover exactly kThreadNum threads");
+
+using G2SCopyA = decltype(make_tiled_copy(
+    g2s_copy_atom{},
+    make_layout(make_shape(Int<kG2SThrM>{}, Int<kG2SThrK>{}),
+                make_stride(Int<kG2SThrK>{}, Int<1>{})),
+    make_layout(make_shape(Int<1>{}, Int<8>{}))));
+
+// --- epilogue smem -> gmem：必须精确铺满 (kMmaPM, kMmaPN) ---
+static constexpr int kS2GThrN = kMmaPN / 8;
+static_assert(kMmaPM * kS2GThrN == kThreadNum,
+              "epilogue thread layout must cover kMmaPM x kMmaPN exactly");
+
+using S2GCopyC = decltype(make_tiled_copy(
+    S2GCopyAtomC{},
+    make_layout(make_shape(Int<kMmaPM>{}, Int<kS2GThrN>{}),
+                make_stride(Int<kS2GThrN>{}, Int<1>{})),
+    make_layout(make_shape(Int<1>{}, Int<8>{}))));
+```
+
+### 为什么这条要单独立一条
+
+改 warp 数而没同步改 epilogue 那处时，**结果是静默错误的**：本次评估实测
+`maxerr` 从 `7.81e-03` 变成 `4.06`，kernel 正常返回，无任何报错。
+两个 `static_assert` 把它变成编译期失败。
+
+### 同族的第三处：共享内存声明
+
+```cpp
+// 原写法：模板类型的 extern __shared__，同一 TU 内无法用两种 T 实例化
+//   nvcc: "declaration is incompatible with previous shm_data"
+// extern __shared__ T shm_data[];
+
+extern __shared__ __align__(16) char smem_raw[];
+T *shm_data = reinterpret_cast<T *>(smem_raw);
+```
+不改这处就无法在一个扩展里同时提供 fp16 和 bf16。
+
+---
+
+## 附：两条被原子强制的硬约束
+
+调 config 时会撞上，先记下来省得试：
+
+1. **`SM75_U32x4_LDSM_N`（`ldmatrix.x4`）强制值级重复 `≥ 2`**
+   即 `kMmaPN = kValRepN × kMmaEURepeatN × 8` 里的 `kValRepN` 不能降到 1，否则
+   `copy_atom.hpp:206  static_assert "TiledCopy uses too few vals for selected CopyAtom"`。
+   想降必须同时换成 `SM75_U32x2_LDSM_N`。
+
+2. **Epilogue 的 C 暂存区复用 `sA` 的一级空间**，要求
+   ```
+   kTileM × kTileK  ≥  kMmaPM × kMmaPN × kSmemLayoutCBatch
+   ```
+   `64×256` 配 8 warp 会踩到（`64×32=2048 < 32×64×2=4096`），
+   解法是把 `kSmemLayoutCBatch` 降到 1，或给 C 单独开 smem。
+
+3. **smem 超限会静默变成 `ctas_per_sm = 0`**，运行时才报
+   `cudaErrorLaunchOutOfResources`。launch 前用
+   `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 查一次，为 0 就换配置。
+   L40S 每 SM 100 KB smem，`128×192×64 s3` 要 120 KB 直接超。
