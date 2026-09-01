@@ -10,13 +10,15 @@ gemm_l40s/csrc/gemm_bias_tn.cu   带 bias 的变体（演示自定义 epilogue�
 gemm_l40s/csrc/cutlass-3.5.0/    CUTLASS submodule（目录名是历史遗留，内容为 v4.7.1）
 docs/                            原理拆解、设计定律、改造路线
 bench/                           变体 benchmark 与原始数据
+tests/                           正确性 gates（结构等价、精度预算、形状契约）
 ```
 
 ## 用法
 
 ```bash
 git submodule update --init --depth 1
-python test.py
+./run_tests.sh --main         # bf16 + fp8 的正确性 gates
+./run_tests.sh                # 全部 gates，见 tests/README.md
 ```
 
 ```python
@@ -30,9 +32,48 @@ c = matmul(a, b, bias=bias)      # bias:(N,)
 > [docs/BENCHMARK.md 数据 7](docs/BENCHMARK.md)）。补法见
 > [docs/ROADMAP.md P0-1](docs/ROADMAP.md)。
 
-## L40S 实测（fp16，中位延迟）
+## L40S 实测
 
-完整数据 12 shape × 12 变体见 [docs/BENCHMARK.md](docs/BENCHMARK.md)。
+完整数据见 [docs/BENCHMARK.md](docs/BENCHMARK.md)。三条精度路径的现状：
+
+### bf16 —— 训练精度，当前的主要目标
+
+sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强制 f32 累加）。
+把 fp16 的配置直接搬过来会**寄存器溢出**，只有 cuBLAS 的 0.40-0.58×；
+把 warp 网格从 4 改成 8（`acc/thread` 192→96）后溢出消失：
+
+| M×N×K | cuBLAS bf16 | 原配置直接搬 | **8-warp** |
+|---|---|---|---|
+| 1024×3072×3072 | 118.2us | 204.0us (0.58×) | **86.3us (1.37×)** |
+| 4096×3072×3072 | 317.1us | 785.1us (0.40×) | 316.7us (1.00×) |
+| 4096×6144×6144 | 1471.5us | 2959.8us (0.50×) | 1430.5us (1.03×) |
+| 8192×12288×3072 | 3054.2us | 5925.5us (0.52×) | 2905.8us (1.05×) |
+
+方案与完整探索见 [docs/BF16_TUNING.md](docs/BF16_TUNING.md)。
+配置目前在 [`bench/variants3.cu`](bench/variants3.cu)（warp 网格已参数化），
+由 [`tests/test_bf16.py`](tests/test_bf16.py) 把关。
+
+### FP8 —— L40S 上唯一显著快过 cuBLAS 的路径
+
+| M×N×K | fp16 | fp8 (e4m3) | 加速 |
+|---|---|---|---|
+| 1024×3072×3072 | 125.1us / 154.5 TF | 82.5us / **234.4 TF** | 1.52× |
+| 4096×3072×3072 | 332.3us / 232.6 TF | 211.5us / **365.5 TF** | 1.57× |
+| 4096×6144×6144 | 1433.7us / 215.7 TF | 871.8us / **354.7 TF** | 1.64× |
+| 8192×12288×3072 | 3290.9us / 187.9 TF | 1876.8us / **329.5 TF** | 1.75× |
+
+**365 TFLOPS，比本 kernel 最好成绩（242）高 51%，比 cuBLAS bf16（200-245）高 1.5-1.75×。**
+CUTLASS submodule 升到 4.7.1 就是为了这个：3.5.0 里根本没有 `cute/arch/mma_sm89.hpp`。
+4.7.1 提供 8 个 FP8 原子，以及 `GemmBlockwise` 的 **Sm89 + FP8 输入 + bf16 输出 +
+128 blockwise scale** 配置（DeepSeek-V3 那套）。
+
+仓库里**还没有** CuTe FP8 kernel（[docs/ROADMAP.md](docs/ROADMAP.md) P2-1）。
+[`tests/test_fp8.py`](tests/test_fp8.py) 已经把参考行为和必须满足的数值性质钉住，
+等 kernel 落地直接接上。
+
+### fp16 —— 出货路径
+
+`matmul()` 目前只支持 fp16，用 fp16 累加。
 
 | M×N×K | cuBLAS | 本 kernel | 比值 |
 |---|---|---|---|
@@ -43,11 +84,10 @@ c = matmul(a, b, bias=bias)      # bias:(N,)
 | 256×3072×3072 | 42.7us | 72.0us | 0.59× |
 
 **优势来源是 tile 尺寸，不是实现技巧**：`1.42× ≈ tile 1.28× × 累加位宽 1.07× × 其余 1.04×`。
-`kTileN=192` 在 3072×1024 上给出 128 个 CTA，L40S 有 142 个 SM → **0.90 wave，一波干完零尾波**。
+`kTileN=192` 在 3072×1024 上给出 128 个 CTA，L40S 有 142 个 SM → **0.90 wave 零尾波**。
 换 shape 就需要换 tile，而当前只有一个，所以 12 个 shape 里有 4 个跑输 cuBLAS。
 
-精度注意：本 kernel 用 **fp16 累加**（`SM80_16x8x16_F16F16F16F16_TN`），
-cuBLAS 默认 fp32 累加。同 shape 下最大绝对误差约 2e-2 vs 9.9e-4。
+精度注意：fp16 累加的最大绝对误差约 2e-2，cuBLAS 的 fp32 累加是 9.9e-4。
 
 ## 三条可手算的设计定律
 
@@ -78,6 +118,7 @@ cuBLAS 默认 fp32 累加。同 shape 下最大绝对误差约 2e-2 vs 9.9e-4。
 | [docs/BF16_TUNING.md](docs/BF16_TUNING.md) | bf16 方案：warp 数杠杆 + FP8 blockwise |
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | 完整实测数据与复现方法 |
 | [bench/README.md](bench/README.md) | 变体 benchmark 工具 |
+| [tests/README.md](tests/README.md) | 正确性 gates 与推导出来的精度预算 |
 
 ## 已知改进方向
 
