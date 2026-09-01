@@ -1,0 +1,88 @@
+[build] 249s
+id  config                          thr   smem  regs   lmem  ctas/SM  accregs
+0   128x192 s3  8w raw              256    60K   186     0B        1       96
+1   128x192 s3  8w P2 (64K)         256    60K   250     0B        1      192
+2   128x192 s3  8w P4 (128K)        256    60K   255    40B        1      192 SPILL
+3   128x192 s3  8w atom             256    60K   198     0B        1      100
+4   128x256 s3  8w atom             256    72K   255    40B        1      132 SPILL
+5   256x128 s3  8w atom             256    72K   255    40B        1      132 SPILL
+6   128x128 s3  8w atom             256    48K   158     0B        1       68
+7   128x128 s3  4w atom             128    48K   255    56B        2      132 SPILL
+8   128x192 s4  8w atom             256    80K   198     0B        1      100
+9   128x192 s2  8w atom             256    40K   198     0B        1      100
+10  128x256 s3 16w atom             512    72K   128    56B        1       68 SPILL
+11  256x128 s3 16w atom             512    72K   128    56B        1       68 SPILL
+12  128x256 s3  8w raw              256    72K   232     0B        1      128
+13  256x128 s3  8w raw              256    72K   232     0B        1      128
+
+=== 1024x3072x3072 ===
+  cuBLAS bf16                        118.1us  163.6 TF
+  torch._scaled_mm (bf16 out)         79.6us  242.8 TF  1.00x maxerr=7.92e-03
+  v0  128x192 s3  8w raw                 47.5us  407.3 TF  1.68x maxerr=1.58e-02 vs_scaled_mm=1.56e-02
+  v1  128x192 s3  8w P2 (64K)            49.2us  392.4 TF  1.62x maxerr=7.88e-03 vs_scaled_mm=1.56e-02
+  v2  128x192 s3  8w P4 (128K)           58.1us  332.9 TF  1.37x maxerr=7.92e-03 vs_scaled_mm=0.00e+00
+  v3  128x192 s3  8w atom                54.5us  354.7 TF  1.46x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v4  128x256 s3  8w atom                64.8us  298.2 TF  1.23x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v5  256x128 s3  8w atom                67.6us  286.0 TF  1.18x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v6  128x128 s3  8w atom                73.5us  263.1 TF  1.08x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v7  128x128 s3  4w atom                91.5us  211.3 TF  0.87x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v8  128x192 s4  8w atom                55.6us  347.4 TF  1.43x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v9  128x192 s2  8w atom                61.9us  312.3 TF  1.29x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v10 128x256 s3 16w atom                75.8us  255.1 TF  1.05x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v11 256x128 s3 16w atom                79.1us  244.2 TF  1.01x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v12 128x256 s3  8w raw                 55.0us  351.4 TF  1.45x maxerr=1.58e-02 vs_scaled_mm=1.56e-02
+  v13 256x128 s3  8w raw                 55.0us  351.4 TF  1.45x maxerr=1.58e-02 vs_scaled_mm=1.56e-02
+
+=== 4096x3072x3072 ===
+  cuBLAS bf16                        318.4us  242.8 TF
+  torch._scaled_mm (bf16 out)        213.4us  362.3 TF  1.00x maxerr=7.94e-03
+  v0  128x192 s3  8w raw                197.0us  392.4 TF  1.08x maxerr=1.58e-02 vs_scaled_mm=1.56e-02
+  v1  128x192 s3  8w P2 (64K)           204.2us  378.6 TF  1.04x maxerr=7.88e-03 vs_scaled_mm=1.56e-02
+  v2  128x192 s3  8w P4 (128K)          225.6us  342.7 TF  0.95x maxerr=7.94e-03 vs_scaled_mm=0.00e+00
+  v3  128x192 s3  8w atom               211.1us  366.2 TF  1.01x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v4  128x256 s3  8w atom               228.3us  338.7 TF  0.93x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v5  256x128 s3  8w atom               215.6us  358.6 TF  0.99x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v6  128x128 s3  8w atom               226.6us  341.1 TF  0.94x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v7  128x128 s3  4w atom               300.0us  257.7 TF  0.71x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v8  128x192 s4  8w atom               213.8us  361.6 TF  1.00x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v9  128x192 s2  8w atom               225.8us  342.4 TF  0.95x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v10 128x256 s3 16w atom               258.9us  298.6 TF  0.82x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v11 256x128 s3 16w atom               273.1us  283.1 TF  0.78x maxerr=7.85e-03 vs_scaled_mm=1.56e-02
+  v12 128x256 s3  8w raw                194.3us  398.0 TF  1.10x maxerr=1.58e-02 vs_scaled_mm=1.56e-02
+  v13 256x128 s3  8w raw                191.2us  404.4 TF  1.12x maxerr=1.58e-02 vs_scaled_mm=1.56e-02
+
+=== 4096x6144x6144 ===
+  cuBLAS bf16                       1438.2us  215.0 TF
+  torch._scaled_mm (bf16 out)        891.6us  346.9 TF  1.00x maxerr=1.54e-02
+  v0  128x192 s3  8w raw                830.8us  372.2 TF  1.07x maxerr=2.76e-02 vs_scaled_mm=3.12e-02
+  v1  128x192 s3  8w P2 (64K)           848.3us  364.5 TF  1.05x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v2  128x192 s3  8w P4 (128K)          943.1us  327.9 TF  0.95x maxerr=1.54e-02 vs_scaled_mm=0.00e+00
+  v3  128x192 s3  8w atom               906.8us  341.0 TF  0.98x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v4  128x256 s3  8w atom               963.6us  320.9 TF  0.93x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v5  256x128 s3  8w atom               902.1us  342.8 TF  0.99x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v6  128x128 s3  8w atom               938.3us  329.6 TF  0.95x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v7  128x128 s3  4w atom              1122.3us  275.5 TF  0.79x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v8  128x192 s4  8w atom               919.8us  336.2 TF  0.97x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v9  128x192 s2  8w atom               914.0us  338.3 TF  0.98x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v10 128x256 s3 16w atom              1117.1us  276.8 TF  0.80x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v11 256x128 s3 16w atom              1126.3us  274.6 TF  0.79x maxerr=1.54e-02 vs_scaled_mm=1.56e-02
+  v12 128x256 s3  8w raw                803.2us  385.0 TF  1.11x maxerr=2.76e-02 vs_scaled_mm=3.12e-02
+  v13 256x128 s3  8w raw                745.9us  414.6 TF  1.20x maxerr=2.76e-02 vs_scaled_mm=3.12e-02
+
+=== 8192x12288x3072 ===
+  cuBLAS bf16                       3021.6us  204.7 TF
+  torch._scaled_mm (bf16 out)       1880.3us  328.9 TF  1.00x maxerr=8.01e-03
+  v0  128x192 s3  8w raw               1622.1us  381.3 TF  1.16x maxerr=1.90e-02 vs_scaled_mm=1.56e-02
+  v1  128x192 s3  8w P2 (64K)          1840.4us  336.0 TF  1.02x maxerr=7.93e-03 vs_scaled_mm=1.56e-02
+  v2  128x192 s3  8w P4 (128K)         1967.5us  314.3 TF  0.96x maxerr=8.01e-03 vs_scaled_mm=0.00e+00
+  v3  128x192 s3  8w atom              1876.1us  329.7 TF  1.00x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v4  128x256 s3  8w atom              1919.4us  322.2 TF  0.98x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v5  256x128 s3  8w atom              1920.2us  322.1 TF  0.98x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v6  128x128 s3  8w atom              2064.6us  299.6 TF  0.91x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v7  128x128 s3  4w atom              2366.4us  261.4 TF  0.79x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v8  128x192 s4  8w atom              1870.9us  330.6 TF  1.00x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v9  128x192 s2  8w atom              1902.5us  325.1 TF  0.99x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v10 128x256 s3 16w atom              2295.5us  269.4 TF  0.82x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v11 256x128 s3 16w atom              2381.1us  259.7 TF  0.79x maxerr=7.86e-03 vs_scaled_mm=1.56e-02
+  v12 128x256 s3  8w raw               1573.7us  393.0 TF  1.19x maxerr=1.90e-02 vs_scaled_mm=1.56e-02
+  v13 256x128 s3  8w raw               1551.0us  398.7 TF  1.21x maxerr=1.90e-02 vs_scaled_mm=1.56e-02

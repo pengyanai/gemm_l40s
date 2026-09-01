@@ -102,3 +102,46 @@ def variants(torch_cuda):
     if elapsed > 10:
         print(f"\n[built bf16/fp16 variant module in {elapsed:.0f}s; cached for later runs]")
     return ext
+
+
+@pytest.fixture(scope="session")
+def matmul_fp8(torch_cuda):
+    """The shipped FP8 entry point (e4m3 in, fp32 accumulate, scaled, bf16 out)."""
+    if torch_cuda.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 tensor cores need sm_89+")
+    from gemm_l40s.ops import matmul_fp8 as _mm
+    return _mm
+
+
+@pytest.fixture(scope="session")
+def fp8_variants(torch_cuda):
+    """bench/variants_fp8.cu -- every FP8 config, for cross-config agreement gates."""
+    import time
+
+    import torch.utils.cpp_extension as cpp_ext
+
+    if torch_cuda.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 tensor cores need sm_89+")
+    cutlass = os.environ.get("CUTLASS_DIR",
+                             os.path.join(REPO_ROOT, "gemm_l40s", "csrc", "cutlass-3.5.0"))
+    if not os.path.isdir(os.path.join(cutlass, "include", "cute")):
+        pytest.skip("CUTLASS headers not found; run `git submodule update --init --depth 1`")
+    os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("GEMM_ARCH", "8.9")
+    for flag in ("-D__CUDA_NO_HALF_OPERATORS__", "-D__CUDA_NO_HALF_CONVERSIONS__",
+                 "-D__CUDA_NO_BFLOAT16_CONVERSIONS__", "-D__CUDA_NO_HALF2_OPERATORS__"):
+        try:
+            cpp_ext.COMMON_NVCC_FLAGS.remove(flag)
+        except ValueError:
+            pass
+    build = os.path.join(REPO_ROOT, "bench", "build_fp8_tests")
+    os.makedirs(build, exist_ok=True)
+    t0 = time.time()
+    ext = cpp_ext.load(name="gemm_fp8_variants_tests",
+                       sources=[os.path.join(REPO_ROOT, "bench", "variants_fp8.cu")],
+                       extra_cuda_cflags=["-O2", "-std=c++17"],
+                       extra_include_paths=[os.path.join(cutlass, "include"),
+                                            os.path.join(cutlass, "tools/util/include")],
+                       build_directory=build, verbose=False)
+    if time.time() - t0 > 10:
+        print(f"\n[built fp8 variant module in {time.time() - t0:.0f}s; cached for later runs]")
+    return ext

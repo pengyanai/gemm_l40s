@@ -205,3 +205,52 @@ T *shm_data = reinterpret_cast<T *>(smem_raw);
    `cudaErrorLaunchOutOfResources`。launch 前用
    `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 查一次，为 0 就换配置。
    L40S 每 SM 100 KB smem，`128×192×64 s3` 要 120 KB 直接超。
+
+---
+
+## 定律 4 — sm_89 fp8 tensor core 的累加不是全精度 fp32
+
+```
+观察：每次 mma 对 running sum 的加法带 ~2^-13 的相对误差（远大于 fp32 的 2^-24）
+后果：K=3072 累积 96 次后，输出对量化参考的 maxerr 是正确实现的 2 倍（一整个 bf16 ulp）
+```
+
+实测（`bench/data/fp8_sweep.log`，1024×3072×3072，最差元素）：
+ref = 2.250206，CUTLASS (`torch._scaled_mm`) = 2.2500，raw tensor-core 累加 = **2.2344**。
+
+### 解法：定期提升到 fp32 寄存器
+
+```cpp
+auto tCrD   = partition_fragment_C(gD);   // 真正的 fp32 累加器
+auto tCrAcc = partition_fragment_C(gD);   // tensor core 的 scratch
+clear(tCrD); clear(tCrAcc);
+for each k-step:
+  gemm(tiled_mma, tCrAcc, A, B, tCrAcc);            // tensor core 只累加 kPromoteSteps 步
+  if (++kstep == kPromoteSteps) {
+    for i: tCrD(i) += tCrAcc(i);  clear(tCrAcc);   // 普通 FADD，全精度
+    kstep = 0;
+  }
+promote residue after the loop
+```
+
+这正是 CUTLASS `mma_multistage_blockwise.h` 里 `tmp_accum_` 的做法，也是 DeepSeek-V3 论文
+"promotion to CUDA cores every 128 elements" 的做法。
+
+### 它和定律 2 的耦合
+
+| 配置（128×192 8 warp） | 累加器寄存器 | regs | lmem | 延迟 |
+|---|---|---|---|---|
+| 不提升 | 96 | 186 | 0 | 47.5us |
+| **每 2 步（64 K）** | **192** | **250** | **0** | **49.2us** |
+| 每 4 步（128 K，= CUTLASS） | 192 | 255 | 40 B | 58.1us |
+| per-atom（4 寄存器 scratch） | 100 | 198 | 0 | 54.5us（ALU 开销） |
+
+**定律 2 在 FP8 下要按两份累加器算**：`2 × kTileM × kTileN / kThreadNum ≤ ~192`。
+128×192 8 warp 刚好卡在线内；128×256 / 256×128 8 warp（2×128=256）必溢出，实测慢 15-30%。
+
+### 一条硬约束（实测踩到）
+
+G2S 的行 tiler 是 `kThreadNum / (kTileK/16)`，tile 的行数必须是它的整数倍：
+16 warp（512 线程）时 tiler = 128 行，`kTileN = 192` 除不尽 → cute **静默越界**，运行时
+`illegal memory access`。已在 config 里加 `static_assert`。（16 warp 本身也不可行：
+`__launch_bounds__(512)` 把寄存器压到 128/线程，任何 promotion 配置都溢出。）

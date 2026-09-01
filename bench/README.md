@@ -33,6 +33,7 @@
 | `variants.cu` | 12 个 fp16 tile / stage / 累加位宽变体 |
 | `variants2.cu` | bf16 + group-M swizzle |
 | `variants3.cu` | **warp 网格参数化**（`kWarpM_/kWarpN_`）+ 三处线程布局按参数推导 |
+| `variants_fp8.cu` / `bench_fp8.py` | FP8 config sweep（tile × stages × warps × promotion 策略）vs `torch._scaled_mm` |
 | `bench.py` | 主 sweep（12 shape × 12 变体），含冷 L2 计时、cuBLAS kernel 名抓取 |
 | `bench2.py` | bf16 / swizzle 对照，`CUTLASS_DIR` 切版本 |
 | `bench3.py` | bf16 调优 sweep，打印 `acc/thread`、`regs`、`lmem`、`ctas/SM` |

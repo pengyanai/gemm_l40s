@@ -10,4 +10,5 @@ L40S / CUDA 12.9 / torch 2.11.0+cu129 上的实测输出，
 | `round3_cutlass42_sm80_fp8.log` | CUTLASS 4.2.0.0 对照 / sm_80 vs sm_89 codegen / FP8 上限 |
 | `round4_bf16_tuning_c471.log` | bf16 warp 数 / tile / stage / kTileK 调优（CUTLASS 4.7.1） |
 | `triton_autotuned.log` | Triton 3.6 autotune 对照组（8 config） |
+| `fp8_sweep.log` | FP8 CuTe kernel：14 个配置 × 4 shape，含 raw / P2 / P4 / per-atom promotion 对照与 `_scaled_mm` 逐元素差 |
 | `shape_guard_probe.log` | 非整除 shape 的越界 / 静默错误 / 崩溃实证 |

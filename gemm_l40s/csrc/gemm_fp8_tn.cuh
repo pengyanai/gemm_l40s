@@ -1,0 +1,385 @@
+// FP8 (e4m3) GEMM for sm_89:  D[M,N] = (A[M,K] @ B[N,K]^T) * scale_a[M] * scale_b[N]
+//
+// A, B are OCP float8_e4m3fn, K-contiguous ("TN" like gemm_tn.cu). Accumulation is fp32
+// (the only fp8 tensor-core accumulator with usable precision on sm_89), the epilogue applies
+// per-tensor or per-row/per-column scales in fp32, and the result is written as bf16.
+//
+// Structure is deliberately identical to gemm_tn.cu (multi-stage cp.async pipeline, ldmatrix,
+// smem-staged epilogue) so the two can be diffed side by side. What changes for 1-byte elements:
+//
+//   MMA atom       SM89_16x8x32_F32E4M3E4M3F32_TN  -- same operand layouts as the int8 atom
+//                  SM80_16x8x32_S32S8S8S32_TN, so ldmatrix.x4 partitions exactly as for int8
+//   kTileK         64 (two K=32 atoms per stage, keeps the 2-deep register pipeline)
+//   smem swizzle   Swizzle<3,4,3>: byte-for-byte the same permutation gemm_tn.cu gets from
+//                  Swizzle<3,3,3> on halfs (M=3 <=> 8 halfs = 16B; for 1-byte elements 16B is
+//                  16 elements <=> M=4). ldmatrix reads 16B per thread-row regardless of the
+//                  element type, so keeping the byte-level swizzle is what keeps it bank-free.
+//   thread layouts derived from the config (docs/DESIGN_RULES.md rule 3), never hard-coded:
+//                  G2S covers 16 elements (16B) per thread along K, S2G covers (kMmaPM, kMmaPN)
+//   warp grid      a template parameter (rule 2): fp32 accumulators mean acc/thread must stay
+//                  <= 128, which for 128x192 needs 8 warps.
+//   promotion      the sm_89 fp8 tensor core does NOT accumulate at full fp32 precision: measured
+//                  ~2^-13 relative error per mma step against the running sum (the same effect
+//                  DeepSeek-V3 documents on H800 and CUTLASS handles in fp8_accumulation.hpp /
+//                  mma_multistage_blockwise.h). So the mma writes into a zeroed scratch fragment
+//                  that is added into the real fp32 accumulator with plain FADDs. kPromoteSteps:
+//                     0   off: accumulate in the tensor core only (fast, ~2^-13 error)
+//                     n>0 full-size scratch, promoted every n k-steps of 32 (n=4 <=> 128 K, the
+//                         DeepSeek/CUTLASS blockwise granularity; bit-identical to _scaled_mm).
+//                         Holds TWO fp32 fragments per thread -- rule 2 must count 2*acc/thread.
+//                    -1   per-atom scratch: one 4-register fragment per mma, promoted at once.
+//                         Register cost ~0 but 8 ALU ops per mma; measured slower than n=2 on
+//                         every shape (bench/data/fp8_sweep.log). Kept for reference.
+//                  Measured on L40S, 128x192 8 warps: raw 47.5us, n=2 49.2us (+3.5%, no spill),
+//                  n=4 58.1us (spills), per-atom 54.5us. n=2 is the shipped default.
+#pragma once
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <torch/types.h>
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include <cute/tensor.hpp>
+
+namespace fp8cfg {
+
+using namespace cute;
+
+template <int kTileM_, int kTileN_, int kTileK_, int kStage_, int kWarpM_, int kWarpN_,
+          int kPromoteSteps_ = 2, typename TOut_ = cute::bfloat16_t, int kSmemLayoutCBatch_ = 2>
+struct GemmConfig {
+  using TIn = cute::float_e4m3_t;
+  using TOut = TOut_;
+  using TAcc = float;
+
+  static constexpr int kTileM = kTileM_;
+  static constexpr int kTileN = kTileN_;
+  static constexpr int kTileK = kTileK_;
+  static constexpr int kStage = kStage_;
+  static constexpr int kSmemLayoutCBatch = kSmemLayoutCBatch_;
+  // see header: 0 = off, n>0 = full scratch promoted every n k-steps (32 K each), -1 = per-atom
+  static constexpr int kPromoteSteps = kPromoteSteps_;
+  static_assert(kPromoteSteps >= -1, "kPromoteSteps: -1 (per-atom), 0 (off) or a positive interval");
+  static_assert(kStage >= 2, "pipeline needs at least 2 stages");
+  static_assert(kTileK == 64, "smem swizzle below is derived for 64-byte rows (kTileK=64 e4m3)");
+
+  // 8 rows x 64 bytes, 16B chunks XOR'd across rows -> ldmatrix reads 8 distinct 16B groups
+  using SmemLayoutAtom = decltype(composition(
+      Swizzle<3, 4, 3>{},
+      make_layout(make_shape(Int<8>{}, Int<kTileK>{}), make_stride(Int<kTileK>{}, Int<1>{}))));
+  using SmemLayoutA = decltype(tile_to_shape(
+      SmemLayoutAtom{}, make_shape(Int<kTileM>{}, Int<kTileK>{}, Int<kStage>{})));
+  using SmemLayoutB = decltype(tile_to_shape(
+      SmemLayoutAtom{}, make_shape(Int<kTileN>{}, Int<kTileK>{}, Int<kStage>{})));
+
+  using mma_op = SM89_16x8x32_F32E4M3E4M3F32_TN;
+  using mma_traits = MMA_Traits<mma_op>;
+  using mma_atom = MMA_Atom<mma_traits>;
+  using mma_atom_shape = typename mma_traits::Shape_MNK;
+
+  static constexpr int kMmaEURepeatM = kWarpM_;
+  static constexpr int kMmaEURepeatN = kWarpN_;
+  static constexpr int kMmaEURepeatK = 1;
+  static constexpr int kValRepN = 2;   // ldmatrix.x4 needs >= 2 value repeats along N
+  static constexpr int kMmaPM = 1 * kMmaEURepeatM * get<0>(mma_atom_shape{});
+  static constexpr int kMmaPN = kValRepN * kMmaEURepeatN * get<1>(mma_atom_shape{});
+  static constexpr int kMmaPK = 1 * kMmaEURepeatK * get<2>(mma_atom_shape{});
+  static_assert(kTileM % kMmaPM == 0 && kTileN % kMmaPN == 0 && kTileK % kMmaPK == 0,
+                "tile must be a multiple of the tiled-MMA footprint");
+
+  using MMA_EU_RepeatT = decltype(make_layout(
+      make_shape(Int<kMmaEURepeatM>{}, Int<kMmaEURepeatN>{}, Int<kMmaEURepeatK>{})));
+  using MMA_P_T = Tile<Int<kMmaPM>, Int<kMmaPN>, Int<kMmaPK>>;
+  using MMA = decltype(make_tiled_mma(mma_atom{}, MMA_EU_RepeatT{}, MMA_P_T{}));
+  static constexpr int kThreadNum = size(MMA{});
+  static constexpr int kAccPerThread = kTileM * kTileN / kThreadNum;   // per fragment
+  // rule 2 for fp8: full-scratch promotion holds TWO fp32 fragments; this must stay <= ~128
+  static constexpr int kAccRegsPerThread = kAccPerThread * (kPromoteSteps > 0 ? 2 : 1)
+                                           + (kPromoteSteps == -1 ? 4 : 0);
+
+  // gmem -> smem: 16 bytes = 16 e4m3 per thread along K
+  static constexpr int kG2SVec = 16;
+  static constexpr int kG2SThrK = kTileK / kG2SVec;
+  static constexpr int kG2SThrM = kThreadNum / kG2SThrK;
+  static_assert(kG2SThrM * kG2SThrK == kThreadNum, "G2S layout must cover kThreadNum exactly");
+  // the G2S tiler is applied whole; a tile that is not a multiple of it silently reads out of
+  // bounds (measured: illegal memory access for 192 rows / 128-row tiler at 16 warps)
+  static_assert(kTileM % kG2SThrM == 0 && kTileN % kG2SThrM == 0,
+                "kTileM and kTileN must be multiples of the G2S row tiler kThreadNum/(kTileK/16)");
+  using g2s_copy_atom = Copy_Atom<Copy_Traits<SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>>, TIn>;
+  using G2SCopyA = decltype(make_tiled_copy(
+      g2s_copy_atom{},
+      make_layout(make_shape(Int<kG2SThrM>{}, Int<kG2SThrK>{}),
+                  make_stride(Int<kG2SThrK>{}, Int<1>{})),
+      make_layout(make_shape(Int<1>{}, Int<kG2SVec>{}))));
+  using G2SCopyB = G2SCopyA;
+
+  // smem -> registers: ldmatrix.x4, 16B per thread-row, 8-bit elements
+  using s2r_copy_atom = Copy_Atom<Copy_Traits<SM75_U32x4_LDSM_N>, TIn>;
+  using S2RCopyAtomA = s2r_copy_atom;
+  using S2RCopyAtomB = s2r_copy_atom;
+
+  // epilogue staging tile in TOut, reusing one pipeline stage of sA
+  using SmemLayoutAtomC = decltype(composition(
+      Swizzle<2, 3, 3>{}, make_layout(make_shape(Int<kMmaPM>{}, Int<kMmaPN>{}),
+                                      make_stride(Int<kMmaPN>{}, Int<1>{}))));
+  using SmemLayoutC = decltype(tile_to_shape(
+      SmemLayoutAtomC{}, make_shape(Int<kMmaPM>{}, Int<kMmaPN>{}, Int<kSmemLayoutCBatch>{})));
+  static_assert(size<0>(SmemLayoutA{}) * size<1>(SmemLayoutA{}) * sizeof(TIn) >=
+                    size(SmemLayoutC{}) * sizeof(TOut),
+                "epilogue C tile does not fit in one pipeline stage of sA");
+
+  using R2SCopyAtomC = Copy_Atom<UniversalCopy<int>, TOut>;               // 2 x bf16
+  static constexpr int kS2GVec = 16 / sizeof(TOut);                        // 8 x bf16 = 16B
+  static constexpr int kS2GThrN = kMmaPN / kS2GVec;
+  static_assert(kMmaPM * kS2GThrN == kThreadNum,
+                "epilogue thread layout must cover kMmaPM x kMmaPN exactly");
+  using S2GCopyAtomC = Copy_Atom<UniversalCopy<cute::uint128_t>, TOut>;
+  using S2GCopyC = decltype(make_tiled_copy(
+      S2GCopyAtomC{},
+      make_layout(make_shape(Int<kMmaPM>{}, Int<kS2GThrN>{}),
+                  make_stride(Int<kS2GThrN>{}, Int<1>{})),
+      make_layout(make_shape(Int<1>{}, Int<kS2GVec>{}))));
+
+  static constexpr int kShmBytesAB =
+      (cute::cosize(SmemLayoutA{}) + cute::cosize(SmemLayoutB{})) * sizeof(TIn);
+  static constexpr int kShmBytesC = cute::cosize(SmemLayoutC{}) * sizeof(TOut);
+  static constexpr int kShmSize = kShmBytesAB > kShmBytesC ? kShmBytesAB : kShmBytesC;
+  static constexpr int kStageBytesA = cute::cosize(SmemLayoutA{}) / kStage * sizeof(TIn);
+};
+
+}  // namespace fp8cfg
+
+// scale_a is read as Sa[m] with stride sa_stride (0 => per-tensor), scale_b as Sb[n] likewise.
+template <typename Config>
+__global__ void __launch_bounds__(Config::kThreadNum)
+gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
+            const float *sa, int sa_stride, const float *sb, int sb_stride,
+            int m, int n, int k) {
+  using namespace cute;
+  using TIn = typename Config::TIn;
+  using TOut = typename Config::TOut;
+  using SmemLayoutA = typename Config::SmemLayoutA;
+  using SmemLayoutB = typename Config::SmemLayoutB;
+  using SmemLayoutC = typename Config::SmemLayoutC;
+  using TiledMMA = typename Config::MMA;
+  using S2RCopyAtomA = typename Config::S2RCopyAtomA;
+  using S2RCopyAtomB = typename Config::S2RCopyAtomB;
+  using G2SCopyA = typename Config::G2SCopyA;
+  using G2SCopyB = typename Config::G2SCopyB;
+  using R2SCopyAtomC = typename Config::R2SCopyAtomC;
+  using S2GCopyC = typename Config::S2GCopyC;
+
+  constexpr int kTileM = Config::kTileM;
+  constexpr int kTileN = Config::kTileN;
+  constexpr int kTileK = Config::kTileK;
+  constexpr int kStage = Config::kStage;
+
+  extern __shared__ __align__(128) char smem_raw[];
+  TIn *Ashm = reinterpret_cast<TIn *>(smem_raw);
+  TIn *Bshm = Ashm + cute::cosize(SmemLayoutA{});
+
+  int idx = threadIdx.x;
+  int ix = blockIdx.x;
+  int iy = blockIdx.y;
+
+  Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(m, k), make_stride(k, Int<1>{}));
+  Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr), make_shape(n, k), make_stride(k, Int<1>{}));
+  Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
+  // scales as (M, N) broadcast views: stride 0 along the axis they do not vary on
+  Tensor Sa = make_tensor(make_gmem_ptr(sa), make_shape(m, n), make_stride(sa_stride, Int<0>{}));
+  Tensor Sb = make_tensor(make_gmem_ptr(sb), make_shape(m, n), make_stride(Int<0>{}, sb_stride));
+
+  Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}), make_coord(iy, _));
+  Tensor gB = local_tile(B, make_tile(Int<kTileN>{}, Int<kTileK>{}), make_coord(ix, _));
+  Tensor gD = local_tile(D, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+  Tensor gSa = local_tile(Sa, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+  Tensor gSb = local_tile(Sb, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+
+  auto sA = make_tensor(make_smem_ptr(Ashm), SmemLayoutA{});
+  auto sB = make_tensor(make_smem_ptr(Bshm), SmemLayoutB{});
+
+  TiledMMA tiled_mma;
+  auto thr_mma = tiled_mma.get_slice(idx);
+  auto tCrA = thr_mma.partition_fragment_A(gA(_, _, 0));   // (MMA, MMA_M, MMA_K)  e4m3
+  auto tCrB = thr_mma.partition_fragment_B(gB(_, _, 0));   // (MMA, MMA_N, MMA_K)  e4m3
+  auto tCrD = thr_mma.partition_fragment_C(gD);            // (MMA, MMA_M, MMA_N)  fp32, final
+  auto tCrAcc = thr_mma.partition_fragment_C(gD);          // full-size tensor-core scratch
+  constexpr int kPromote = Config::kPromoteSteps;
+  auto &tCrMma = kPromote > 0 ? tCrAcc : tCrD;             // where cute::gemm accumulates (n>0 / 0)
+  clear(tCrD);
+  if constexpr (kPromote > 0) clear(tCrAcc);
+  int kstep = 0;
+
+  auto s2r_tiled_copy_a = make_tiled_copy_A(S2RCopyAtomA{}, tiled_mma);
+  auto s2r_thr_copy_a = s2r_tiled_copy_a.get_slice(idx);
+  auto tAsA = s2r_thr_copy_a.partition_S(sA);
+  auto tCrA_view = s2r_thr_copy_a.retile_D(tCrA);
+
+  auto s2r_tiled_copy_b = make_tiled_copy_B(S2RCopyAtomB{}, tiled_mma);
+  auto s2r_thr_copy_b = s2r_tiled_copy_b.get_slice(idx);
+  auto tBsB = s2r_thr_copy_b.partition_S(sB);
+  auto tCrB_view = s2r_thr_copy_b.retile_D(tCrB);
+
+  G2SCopyA g2s_tiled_copy_a;
+  auto g2s_thr_copy_a = g2s_tiled_copy_a.get_slice(idx);
+  auto tAgA_copy = g2s_thr_copy_a.partition_S(gA);
+  auto tAsA_copy = g2s_thr_copy_a.partition_D(sA);
+
+  G2SCopyB g2s_tiled_copy_b;
+  auto g2s_thr_copy_b = g2s_tiled_copy_b.get_slice(idx);
+  auto tBgB_copy = g2s_thr_copy_b.partition_S(gB);
+  auto tBsB_copy = g2s_thr_copy_b.partition_D(sB);
+
+  int itile_to_read = 0;
+  int ismem_read = 0;
+  int ismem_write = 0;
+
+  // prologue: kStage-1 tiles in flight
+#pragma unroll
+  for (int istage = 0; istage < kStage - 1; ++istage) {
+    cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, istage), tAsA_copy(_, _, _, istage));
+    cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, istage), tBsB_copy(_, _, _, istage));
+    cp_async_fence();
+    ++itile_to_read;
+    ++ismem_write;
+  }
+  cp_async_wait<kStage - 2>();
+  __syncthreads();
+
+  int ik = 0;
+  cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik, ismem_read), tCrA_view(_, _, ik));
+  cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik, ismem_read), tCrB_view(_, _, ik));
+
+  int ntile = k / kTileK;
+#pragma unroll 1
+  for (int itile = 0; itile < ntile; ++itile) {
+    int nk = size<2>(tCrA);
+#pragma unroll
+    for (int ik = 0; ik < nk; ++ik) {
+      int ik_next = (ik + 1) % nk;
+      if (ik == nk - 1) {
+        cp_async_wait<kStage - 2>();     // only the oldest stage must have landed
+        __syncthreads();
+        ismem_read = (ismem_read + 1) % kStage;
+      }
+      cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik_next, ismem_read), tCrA_view(_, _, ik_next));
+      cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik_next, ismem_read), tCrB_view(_, _, ik_next));
+      if (ik == 0) {
+        if (itile_to_read < ntile) {
+          cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, itile_to_read), tAsA_copy(_, _, _, ismem_write));
+          cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, itile_to_read), tBsB_copy(_, _, _, ismem_write));
+          ++itile_to_read;
+          ismem_write = (ismem_write + 1) % kStage;
+        }
+        cp_async_fence();                // unconditional: keeps the wait<> count aligned
+      }
+      if constexpr (kPromote == -1) {
+        // per-atom promotion: D = A*B + 0 into a 4-register scratch, then FADD into tCrD
+#pragma unroll
+        for (int im = 0; im < size<1>(tCrD); ++im) {
+#pragma unroll
+          for (int in = 0; in < size<2>(tCrD); ++in) {
+            auto acc1 = make_fragment_like(tCrD(_, im, in));
+            clear(acc1);
+            cute::gemm(tiled_mma, acc1, tCrA(_, im, ik), tCrB(_, in, ik), acc1);
+#pragma unroll
+            for (int e = 0; e < size(acc1); ++e) tCrD(e, im, in) += acc1(e);
+          }
+        }
+      } else {
+        cute::gemm(tiled_mma, tCrMma, tCrA(_, _, ik), tCrB(_, _, ik), tCrMma);
+        if constexpr (kPromote > 0) {
+          if (++kstep == kPromote) {
+#pragma unroll
+            for (int i = 0; i < size(tCrD); ++i) tCrD(i) += tCrAcc(i);
+            clear(tCrAcc);
+            kstep = 0;
+          }
+        }
+      }
+    }
+  }
+  if constexpr (kPromote > 0) {                              // residue (steps % kPromote != 0)
+#pragma unroll
+    for (int i = 0; i < size(tCrD); ++i) tCrD(i) += tCrAcc(i);
+  }
+
+  // epilogue 1: scales, in fp32, before any rounding
+  auto tCgSa = thr_mma.partition_C(gSa);
+  auto tCgSb = thr_mma.partition_C(gSb);
+#pragma unroll
+  for (int i = 0; i < size(tCrD); ++i) {
+    tCrD(i) = tCrD(i) * tCgSa(i) * tCgSb(i);
+  }
+
+  // epilogue 2: fp32 regs -> bf16 -> smem (reusing the consumed sA stage) -> 16B stores
+  TOut *Cshm = reinterpret_cast<TOut *>(smem_raw + ismem_read * Config::kStageBytesA);
+  auto sC = make_tensor(make_smem_ptr(Cshm), SmemLayoutC{});
+
+  auto r2s_tiled_copy_c = make_tiled_copy_C(R2SCopyAtomC{}, tiled_mma);
+  auto r2s_thr_copy_c = r2s_tiled_copy_c.get_slice(idx);
+  auto tCrC_r2s = r2s_thr_copy_c.retile_S(tCrD);
+  auto tCsC_r2s = r2s_thr_copy_c.partition_D(sC);
+
+  S2GCopyC s2g_tiled_copy_c;
+  auto s2g_thr_copy_c = s2g_tiled_copy_c.get_thread_slice(idx);
+  auto tCsC_s2g = s2g_thr_copy_c.partition_S(sC);
+  auto tCgC_s2g = s2g_thr_copy_c.partition_D(gD);
+
+  auto tCgC_s2gx = group_modes<1, 3>(tCgC_s2g);
+  auto tCrC_r2sx = group_modes<1, 3>(tCrC_r2s);
+
+  int step = size<3>(tCsC_r2s);
+#pragma unroll
+  for (int i = 0; i < size<1>(tCrC_r2sx); i += step) {
+#pragma unroll
+    for (int j = 0; j < step; ++j) {
+      auto src = tCrC_r2sx(_, i + j);
+      auto t = make_tensor_like<TOut>(src);
+#pragma unroll
+      for (int e = 0; e < size(src); ++e) {
+        t(e) = TOut(src(e));
+      }
+      cute::copy(r2s_tiled_copy_c, t, tCsC_r2s(_, 0, 0, j));
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < step; ++j) {
+      cute::copy(s2g_tiled_copy_c, tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
+    }
+    __syncthreads();
+  }
+}
+
+// Host-side launch helper shared by the shipped entry point and bench/variants_fp8.cu.
+template <typename Config>
+inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torch::Tensor &b,
+                            const torch::Tensor &scale_a, const torch::Tensor &scale_b) {
+  const int m = a.size(0), k = a.size(1), n = b.size(0);
+  TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
+              "gemm_fp8 expects float8_e4m3fn inputs");
+  TORCH_CHECK(a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous(),
+              "gemm_fp8 expects contiguous CUDA tensors; A is (M,K), B is (N,K)");
+  TORCH_CHECK(b.size(1) == k, "K mismatch: A is (", m, ",", k, "), B is (", n, ",", b.size(1), ")");
+  TORCH_CHECK(m % Config::kTileM == 0 && n % Config::kTileN == 0 && k % Config::kTileK == 0,
+              "gemm_fp8 requires M%", Config::kTileM, "==0, N%", Config::kTileN, "==0, K%",
+              Config::kTileK, "==0; got ", m, "x", n, "x", k, " (no predication yet)");
+  TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_b.scalar_type() == at::kFloat &&
+              scale_a.is_cuda() && scale_b.is_cuda() && scale_a.is_contiguous() && scale_b.is_contiguous(),
+              "scales must be contiguous float32 CUDA tensors");
+  TORCH_CHECK(scale_a.numel() == 1 || scale_a.numel() == m,
+              "scale_a must have 1 (per-tensor) or M (per-row) elements, got ", scale_a.numel());
+  TORCH_CHECK(scale_b.numel() == 1 || scale_b.numel() == n,
+              "scale_b must have 1 (per-tensor) or N (per-column) elements, got ", scale_b.numel());
+  TORCH_CHECK(d.scalar_type() == at::kBFloat16 && d.size(0) == m && d.size(1) == n && d.is_contiguous(),
+              "output must be a contiguous bf16 (M,N) tensor");
+
+  auto kern = gemm_fp8_tn<Config>;
+  cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+  dim3 grid(n / Config::kTileN, m / Config::kTileM);
+  kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
+      d.data_ptr(), a.data_ptr(), b.data_ptr(),
+      scale_a.data_ptr<float>(), scale_a.numel() == 1 ? 0 : 1,
+      scale_b.data_ptr<float>(), scale_b.numel() == 1 ? 0 : 1, m, n, k);
+}

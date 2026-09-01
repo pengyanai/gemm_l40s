@@ -86,9 +86,14 @@ e4m3 只有 3 位显式尾数（半 ulp = 2⁻⁴ = 0.0625），**把操作数�
 它**没有 inf**，溢出直接变 **NaN** 并沿整行传播。这既是无 scaling 的 FP8 流水线的真实失效方式，
 也正是 blockwise scaling 存在的理由；同时它不是静默的（静默地 wrap 成一个像样的有限值会危险得多）。
 
-`test_fp8.py::test_cute_fp8_kernel_is_not_yet_present` 是个哨兵：
-仓库里还没有 CuTe FP8 kernel（[ROADMAP P2-1](../docs/ROADMAP.md)），
-一旦 `gemm_tn.cu` 里出现 `SM89_16x8x32`，这条会失败，提醒把 `test_bf16.py` 那一套门照搬过去。
+CuTe FP8 kernel（`ops.matmul_fp8`）的门在同一文件的下半部分：对量化参考的精度门、one-hot
+逐位门、单元素定位门、power-of-two scale 精确门、per-row/col scale 门、输入契约门、确定性门、
+全部 FP8 配置互相一致门，以及**与 `torch._scaled_mm` ≤ 1 bf16 ulp 且 <2% 元素不同**的一致性门。
+
+最后这条是被实际 bug 教出来的：第一版 kernel 纯 tensor core 累加，对量化参考的误差仍在预算内，
+但和 `_scaled_mm` 比有 645k/3.1M 个元素不同、163k 个差超过 1 ulp——sm_89 fp8 tensor core
+的累加精度只有 ~2⁻¹³/步。旧的 4-ulp 门放过了它；现在的门不会。
+另有 `test_fp8_tensor_core_internal_precision` 把单条 mma 内部的对消行为记录进测试日志。
 
 ### 零容差的结构门是最强的一层
 

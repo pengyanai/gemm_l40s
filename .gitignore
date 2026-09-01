@@ -5,3 +5,5 @@ build
 .pytest_cache
 __pycache__/
 bench/build_tests
+bench/build_fp8
+bench/build_fp8_tests

@@ -5,8 +5,9 @@ L40S (sm_89) 上的 CuTe FP16 GEMM kernel，`D[M,N] = A[M,K] @ B[N,K]^T`（TN �
 多级 `cp.async` 流水、smem swizzle、`ldmatrix`、经 smem 中转的 epilogue。
 
 ```
-gemm_l40s/csrc/gemm_tn.cu        kernel + config（约 210 + 110 行）
+gemm_l40s/csrc/gemm_tn.cu        fp16 kernel + config（约 210 + 110 行）
 gemm_l40s/csrc/gemm_bias_tn.cu   带 bias 的变体（演示自定义 epilogue）
+gemm_l40s/csrc/gemm_fp8_tn.cuh   FP8 (e4m3) kernel：fp32 promotion、scale epilogue、bf16 输出
 gemm_l40s/csrc/cutlass-3.5.0/    CUTLASS submodule（目录名是历史遗留，内容为 v4.7.1）
 docs/                            原理拆解、设计定律、改造路线
 bench/                           变体 benchmark 与原始数据
@@ -22,13 +23,15 @@ git submodule update --init --depth 1
 ```
 
 ```python
-from gemm_l40s.ops import matmul
-c = matmul(a, b)                 # a:(M,K) b:(N,K) fp16, contiguous
-c = matmul(a, b, bias=bias)      # bias:(N,)
+from gemm_l40s.ops import matmul, matmul_fp8
+c = matmul(a, b)                          # fp16: a:(M,K) b:(N,K) contiguous -> fp16
+c = matmul(a, b, bias=bias)               # bias:(N,)
+y = matmul_fp8(a8, b8, scale_a, scale_b)  # e4m3 -> bf16; scale: float / (M,) / (N,)
 ```
 
-> **当前形状契约**：M / N / K 必须分别被 **128 / 192 / 32** 整除。
-> kernel 没有 predication，不满足时会静默算错或崩溃（见
+> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是
+> **128 / 192 / 64**。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
+> `TORCH_CHECK`（见
 > [docs/BENCHMARK.md 数据 7](docs/BENCHMARK.md)）。补法见
 > [docs/ROADMAP.md P0-1](docs/ROADMAP.md)。
 
@@ -53,23 +56,23 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
 配置目前在 [`bench/variants3.cu`](bench/variants3.cu)（warp 网格已参数化），
 由 [`tests/test_bf16.py`](tests/test_bf16.py) 把关。
 
-### FP8 —— L40S 上唯一显著快过 cuBLAS 的路径
+### FP8 —— L40S 上唯一显著快过 cuBLAS 的路径（已实现）
 
-| M×N×K | fp16 | fp8 (e4m3) | 加速 |
-|---|---|---|---|
-| 1024×3072×3072 | 125.1us / 154.5 TF | 82.5us / **234.4 TF** | 1.52× |
-| 4096×3072×3072 | 332.3us / 232.6 TF | 211.5us / **365.5 TF** | 1.57× |
-| 4096×6144×6144 | 1433.7us / 215.7 TF | 871.8us / **354.7 TF** | 1.64× |
-| 8192×12288×3072 | 3290.9us / 187.9 TF | 1876.8us / **329.5 TF** | 1.75× |
+`ops.matmul_fp8`：e4m3 输入、fp32 累加（带 promotion）、per-tensor / per-row / per-col scale、bf16 输出。
 
-**365 TFLOPS，比本 kernel 最好成绩（242）高 51%，比 cuBLAS bf16（200-245）高 1.5-1.75×。**
-CUTLASS submodule 升到 4.7.1 就是为了这个：3.5.0 里根本没有 `cute/arch/mma_sm89.hpp`。
-4.7.1 提供 8 个 FP8 原子，以及 `GemmBlockwise` 的 **Sm89 + FP8 输入 + bf16 输出 +
-128 blockwise scale** 配置（DeepSeek-V3 那套）。
+| M×N×K | cuBLAS bf16 | `torch._scaled_mm` | **本 kernel** | vs `_scaled_mm` | vs cuBLAS bf16 |
+|---|---|---|---|---|---|
+| 1024×3072×3072 | 118.1us | 79.6us / 243 TF | **49.2us / 392 TF** | **1.62×** | **2.40×** |
+| 4096×3072×3072 | 318.4us | 213.4us / 362 TF | **204.2us / 379 TF** | 1.04× | 1.56× |
+| 4096×6144×6144 | 1438.2us | 891.6us / 347 TF | **848.3us / 365 TF** | 1.05× | 1.70× |
+| 8192×12288×3072 | 3021.6us | 1880.3us / 329 TF | **1840.4us / 336 TF** | 1.02× | 1.64× |
 
-仓库里**还没有** CuTe FP8 kernel（[docs/ROADMAP.md](docs/ROADMAP.md) P2-1）。
-[`tests/test_fp8.py`](tests/test_fp8.py) 已经把参考行为和必须满足的数值性质钉住，
-等 kernel 落地直接接上。
+精度与 `_scaled_mm` 同级。两个要点，详见 [docs/KERNEL_ANATOMY.md §6](docs/KERNEL_ANATOMY.md)：
+
+- 从 fp16 kernel 到 e4m3 只改五处（原子、`kTileK`、字节级等价的 swizzle、按参数推的线程布局、累加）。
+- **sm_89 fp8 tensor core 的累加不是全精度 fp32**（每步 ~2⁻¹³）。必须定期把部分和 FADD 进
+  fp32 寄存器；每 64 K 一次只慢 3.5%。第一版没做这一步，误差正好是 CUTLASS 的 2 倍——
+  [定律 4](docs/DESIGN_RULES.md)。
 
 ### fp16 —— 出货路径
 
@@ -130,7 +133,7 @@ CUTLASS submodule 升到 4.7.1 就是为了这个：3.5.0 里根本没有 `cute/
 | P0 | 三处硬编码参数化（warp 网格 + 两处 copy 布局 + 类型擦除 smem） | 解锁后面全部优化 |
 | P1 | tile 分发表（按定律 1 选） | 小 shape **+74%**，大 shape +8~14% |
 | P1 | bf16 走 8 warp（按定律 2） | 0.40-0.58× → **0.94-1.37×** cuBLAS |
-| P2 | FP8 blockwise（CUTLASS 4.7.1 已有 SM89 + bf16 输出配置） | **365 TFLOPS**，fp16 的 1.5-1.75× |
+| P2 | ~~FP8 CuTe kernel~~ **已落地**；剩 128×128 blockwise scale | 392 TFLOPS，cuBLAS bf16 的 2.4× |
 | P2 | Split-K / Stream-K | M=256 时 SM 空转 78%，可拿 1.5×+ |
 
 已实测确认**无效**的方向：L2 group-M rasterization（L40S 有 96MB L2，装得下整个 B）、
@@ -141,5 +144,5 @@ CUTLASS submodule 升到 4.7.1 就是为了这个：3.5.0 里根本没有 `cute/
 L40S / CUDA 12.9 / PyTorch 2.11.0+cu129 / CUTLASS 4.7.1（3.5.0 与 4.2.0.0 亦验证过，
 零改动编译通过且性能一致）。
 
-`ops.py` 目前硬编码 `TORCH_CUDA_ARCH_LIST='8.0'`——在 L40S 上靠同主版本 cubin 兼容运行，
-实测与 sm_89 编译性能无差异，但换到 Hopper 会失效。
+`ops.py` 默认 `TORCH_CUDA_ARCH_LIST='8.9'`（可用环境变量覆盖）：FP8 路径用的
+`SM89_16x8x32` 原子只在 `__CUDA_ARCH__ >= 890` 下启用。fp16 路径 8.0 与 8.9 实测无差异。
