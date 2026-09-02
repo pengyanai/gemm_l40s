@@ -432,3 +432,174 @@ def test_fp8_tensor_core_internal_precision(torch_cuda, matmul_fp8, scaled_mm):
           f"scaled_mm={ref[0, 0].item()}")
     assert torch.equal(ours, ref), "CuTe and CUTLASS disagree on an in-mma cancellation case"
     assert (ours.float() == ours[0, 0].float()).all(), "result should be uniform across the tile"
+
+
+# --------------------------------------------------------------------------------------
+# Blockwise scaling: ops.matmul_fp8_blockwise (1x128 activation groups, 128x128 weight blocks)
+# --------------------------------------------------------------------------------------
+
+@pytest.fixture(scope="session")
+def fp8_blockwise(torch_cuda):
+    if torch_cuda.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 tensor cores need sm_89+")
+    from gemm_l40s import ops
+    return ops
+
+
+def _blockwise_ref(torch, a8, sa, b8, sb):
+    """Loop-over-k-blocks fp32 reference for the blockwise contract."""
+    M, K = a8.shape
+    N = b8.shape[0]
+    a_deq, b_deq = a8.float(), b8.float()
+    ref = torch.zeros((M, N), device="cuda", dtype=torch.float32)
+    for kb in range(K // 128):
+        part = a_deq[:, kb * 128:(kb + 1) * 128] @ b_deq[:, kb * 128:(kb + 1) * 128].T
+        s_n = sb[:, kb].repeat_interleave(128)[:N]                 # per-column via its block
+        ref += part * sa[:, kb, None] * s_n[None, :]
+    return ref
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M,N,K", [(128, 384, 128), (1024, 3072, 3072), (4096, 3072, 3072)])
+def test_blockwise_matches_reference(torch_cuda, fp8_blockwise, M, N, K):
+    """End-to-end: quantise with the shipped helpers, gate against the blockwise fp32 reference.
+
+    With per-group scaling the quantised values span e4m3's full range, so the reference is
+    the dequantised blockwise product and the budget is the bf16-output/f32-accumulate one,
+    scaled by the actual rms of the scaled operands.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05   # unequal magnitudes
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    out = ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+    torch.cuda.synchronize()
+    assert out.dtype == torch.bfloat16 and out.shape == (M, N)
+    assert torch.isfinite(out).all()
+
+    ref = _blockwise_ref(torch, a8, sa, b8, sb)
+    maxerr = (out.float() - ref).abs().max().item()
+    # effective operand scale after dequantisation ~ the original tensors' rms
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           x.float().pow(2).mean().sqrt().item(),
+                           w.float().pow(2).mean().sqrt().item())
+    assert maxerr < tol, f"{M}x{N}x{K}: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
+
+
+@pytest.mark.gpu
+def test_blockwise_scales_are_exact_per_block(torch_cuda, fp8_blockwise):
+    """Tolerance-free: one-hot A rows + power-of-two scales pin every (m, kb, nb) lookup.
+
+    A[i, :] = e_{j(i)} with j(i) sweeping all K blocks; sa and sb are distinct powers of two
+    per (row, block) / (block, block). The expected output is exactly
+    B[n, j] * sa[m, j//128] * sb[n//128, j//128], representable in bf16 bitwise. Any error in
+    the kb computation, the n->n/128 mapping, or the coordinate tensor is a hard mismatch --
+    including off-by-one block indexing that a smooth-scale test would average away.
+    """
+    torch = torch_cuda
+    M, N, K = 256, 384, 512                                     # 4 k-blocks, 3 n-blocks
+    KB, NB = K // 128, (N + 127) // 128
+    j = (torch.arange(M, device="cuda") * 37) % K               # hits every k-block
+    a = torch.zeros((M, K), device="cuda", dtype=torch.float32)
+    a[torch.arange(M, device="cuda"), j] = 1.0
+    b = torch.randn((N, K), device="cuda", dtype=torch.float32)
+    a8, b8 = a.to(torch.float8_e4m3fn), b.to(torch.float8_e4m3fn)
+
+    sa = 2.0 ** ((torch.arange(M, device="cuda")[:, None] + torch.arange(KB, device="cuda")[None, :]) % 5 - 2)
+    sb = 2.0 ** ((torch.arange(NB, device="cuda")[:, None] + torch.arange(KB, device="cuda")[None, :]) % 4 - 1)
+    out = fp8_blockwise.matmul_fp8_blockwise(a8, b8, sa.float().contiguous(), sb.float().contiguous())
+    torch.cuda.synchronize()
+
+    kb_of = (j // 128)
+    nb_of = torch.arange(N, device="cuda") // 128
+    expected = (b8.float()[:, j].T * sa[torch.arange(M, device="cuda"), kb_of][:, None]
+                * sb[nb_of[None, :], kb_of[:, None]]).to(torch.bfloat16)
+    assert torch.equal(out, expected), (
+        f"{(out != expected).sum().item()}/{M * N} elements differ from an exactly "
+        f"representable result -- kb / n-block / coordinate indexing is wrong")
+
+
+@pytest.mark.gpu
+def test_blockwise_agrees_with_per_tensor_when_scales_are_uniform(torch_cuda, fp8_blockwise, matmul_fp8):
+    """All-ones scales must reduce blockwise to the per-tensor kernel exactly.
+
+    Both kernels then compute identical maths with the same 64-K promotion interval, so the
+    outputs must be bitwise equal -- this pins the FMA promotion path against the FADD one.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    M, N, K = 1024, 3072, 3072
+    a8 = (torch.randn((M, K), device="cuda", dtype=torch.bfloat16) * 0.1).to(torch.float8_e4m3fn)
+    b8 = (torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.1).to(torch.float8_e4m3fn)
+    sa = torch.ones((M, K // 128), device="cuda", dtype=torch.float32)
+    sb = torch.ones((N // 128, K // 128), device="cuda", dtype=torch.float32)
+    bw = fp8_blockwise.matmul_fp8_blockwise(a8, b8, sa, sb)
+    pt = matmul_fp8(a8, b8)
+    torch.cuda.synchronize()
+    assert torch.equal(bw, pt), (
+        f"uniform scales: blockwise differs from per-tensor at "
+        f"{(bw != pt).sum().item()}/{M * N} elements")
+
+
+@pytest.mark.gpu
+def test_blockwise_quantisation_beats_per_tensor_on_outliers(torch_cuda, fp8_blockwise):
+    """The reason blockwise exists: an outlier only poisons its own 1x128 group.
+
+    Sizing the outlier taught something worth keeping: e4m3 is a *float* format, so a
+    per-tensor scale does NOT crush relative precision until typical values underflow into
+    the subnormal range. With values ~1, that takes amax/448 > 2^-6, i.e. an outlier beyond
+    ~30000 -- a 3000 outlier measured as harmless (per-tensor err 4.78e-2 vs blockwise
+    4.71e-2). At 1e5 the per-tensor path pushes typical values to ~0.0045, deep in e4m3
+    subnormals (1-2 mantissa bits), and group scaling wins by an order of magnitude. So the
+    honest claim is: blockwise protects against *extreme* dynamic range, and this test pins
+    the regime where that is true.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    M, N, K = 256, 384, 1024
+    x = torch.randn((M, K), device="cuda", dtype=torch.float32)
+    x[0, 0] = 1.0e5                # beyond the ~3e4 underflow threshold for values ~1
+    w = torch.randn((N, K), device="cuda", dtype=torch.float32) * 0.05
+    truth = x @ w.T
+
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    err_block = (ops.matmul_fp8_blockwise(a8, b8, sa, sb).float() - truth).abs()
+
+    s_pt = x.abs().max() / 448.0
+    a8_pt = (x / s_pt).to(torch.float8_e4m3fn)
+    s_w = w.abs().max() / 448.0
+    b8_pt = (w / s_w).to(torch.float8_e4m3fn)
+    one = torch.tensor(1.0, device="cuda")
+    pt = torch._scaled_mm(a8_pt, b8_pt.T, scale_a=one * s_pt, scale_b=one * s_w,
+                          out_dtype=torch.bfloat16).float()
+    err_pt = (pt - truth).abs()
+
+    # rows other than the outlier's own: blockwise must be substantially more accurate.
+    # Measured at 1e5: per-tensor 1.64e-1 vs blockwise 4.7e-2 -- 3.5x. The gap is bounded by
+    # K=1024 averaging the per-element subnormal error into the sums, so the gate asks for 3x.
+    r_block = err_block[1:].mean().item()
+    r_pt = err_pt[1:].mean().item()
+    assert r_block * 3 < r_pt, (
+        f"blockwise mean err {r_block:.3e} not >=3x better than per-tensor {r_pt:.3e} "
+        f"under an activation outlier -- group scaling is not isolating it")
+
+
+@pytest.mark.gpu
+def test_blockwise_rejects_bad_inputs(torch_cuda, fp8_blockwise):
+    torch = torch_cuda
+    ops = fp8_blockwise
+    a8 = torch.zeros((128, 192), device="cuda", dtype=torch.float8_e4m3fn)   # K=192 % 128 != 0
+    b8 = torch.zeros((192, 192), device="cuda", dtype=torch.float8_e4m3fn)
+    sa = torch.ones((128, 1), device="cuda"); sb = torch.ones((2, 1), device="cuda")
+    with pytest.raises(RuntimeError):
+        ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+    a8 = torch.zeros((128, 256), device="cuda", dtype=torch.float8_e4m3fn)
+    b8 = torch.zeros((192, 256), device="cuda", dtype=torch.float8_e4m3fn)
+    with pytest.raises(RuntimeError):                                        # wrong sa shape
+        ops.matmul_fp8_blockwise(a8, b8, torch.ones((128, 3), device="cuda"),
+                                 torch.ones((2, 2), device="cuda"))

@@ -12,3 +12,10 @@ torch::Tensor forward_fp8(torch::Tensor a, torch::Tensor b, torch::Tensor scale_
   launch_gemm_fp8<ShippedFp8Config>(d, a, b, scale_a, scale_b);
   return d;
 }
+
+torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
+                                    torch::Tensor scale_b) {
+  auto d = torch::empty({a.size(0), b.size(0)}, a.options().dtype(torch::kBFloat16));
+  launch_gemm_fp8_blockwise<ShippedFp8Config>(d, a, b, scale_a, scale_b);
+  return d;
+}

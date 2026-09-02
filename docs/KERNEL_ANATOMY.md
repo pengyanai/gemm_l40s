@@ -199,3 +199,23 @@ P2 与 P4 的差别全在寄存器：scratch 生命期越短编译器分配得�
 
 **结论**：FP8 kernel 的可用精度取决于 promotion，而 promotion 的可用性取决于寄存器——
 定律 2 在 FP8 下要按两份累加器算，128×192 8 warp（96×2=192）是 255 上限内最大的那个 tile。
+
+### 6.2 blockwise scale 骑在 promotion 上（`gemm_fp8_blockwise_tn`）
+
+DeepSeek-V3 的量化方案要求每个 128-K 块有自己的 scale：
+`D[m,n] = Σ_kb sa[m,kb]·sb[n/128,kb]·(该块内的部分点积)`。
+看起来要在 K 循环里做逐块乘法，但 §6.1 的 promotion 恰好提供了现成的挂点——
+**把 promotion 的 FADD 换成 FMA 就是 blockwise**，寄存器占用一字不变：
+
+- 分配律让 promotion 间隔与 scale 块解耦：64-K 间隔的两次 promotion 用同一个 kb 的 scale，
+  结果与单次 128-K promotion 数学相同（`(p1+p2)·s = p1·s + p2·s`）。
+  上一版结论"blockwise 需要会溢出的 P4 间隔"是错的，不需要。
+- 每元素的 `(m, n)` 全局坐标来自 `make_identity_tensor(shape(M,N))` + `partition_C`——
+  identity tensor 不占寄存器，坐标是纯下标算术。这解决了 kTileN=192 横跨 1.5 个 weight 块、
+  `n → n/128` 在 tile 内非仿射的问题。
+- uniform scale（全 1）时与 per-tensor kernel **逐位相同**（测试
+  `test_blockwise_agrees_with_per_tensor_when_scales_are_uniform` 把 FMA 路钉在 FADD 路上）。
+- 开销：**+26-29% vs per-tensor**（每 promotion 每线程 96×2 次 L1 scale load + FMUL）。
+  去重缓存（8 行 + ≤3 n 块 / 线程）可把 load 数降 ~17×，留作后续优化。
+- 另一个教训进了 `ops.py`：Python 侧每次调用 `torch.ones(1)` 造默认 scale = 两次额外
+  kernel launch ≈ 18us——比 M=1024 的 GEMM 本身还贵三分之一。默认/浮点 scale 按 device 缓存。

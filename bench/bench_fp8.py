@@ -85,5 +85,22 @@ for spec in args.shapes.split(","):
         d_sm = (out.float() - sm_out).abs().max().item()
         print(f"  v{v:<2d} {nm:<30} {u:8.1f}us {2 * M * N * K / u / 1e6:6.1f} TF {us_sm / u:5.2f}x "
               f"maxerr={err:.2e} vs_scaled_mm={d_sm:.2e}", flush=True)
+    # blockwise-scaled path (shipped config) vs the per-tensor path
+    try:
+        import sys
+        sys.path.insert(0, os.path.join(HERE, ".."))
+        from gemm_l40s import ops as _ops
+        sa_bw = torch.ones((M, K // 128), device="cuda", dtype=torch.float32)
+        sb_bw = torch.ones((N // 128, K // 128), device="cuda", dtype=torch.float32)
+        out_bw = _ops.matmul_fp8_blockwise(a8, b8, sa_bw, sb_bw)
+        torch.cuda.synchronize()
+        err_bw = (out_bw.float() - ref).abs().max().item()
+        u_bw = timeit(lambda: _ops.matmul_fp8_blockwise(a8, b8, sa_bw, sb_bw))
+        u_pt = timeit(lambda: _ops.matmul_fp8(a8, b8))
+        print(f"  shipped per-tensor (ops)        {u_pt:8.1f}us {2 * M * N * K / u_pt / 1e6:6.1f} TF", flush=True)
+        print(f"  shipped blockwise  (ops)        {u_bw:8.1f}us {2 * M * N * K / u_bw / 1e6:6.1f} TF "
+              f"(+{(u_bw / u_pt - 1) * 100:.1f}% vs per-tensor) maxerr={err_bw:.2e}", flush=True)
+    except Exception as ex:  # noqa: BLE001
+        print(f"  blockwise section failed: {str(ex)[:100]}", flush=True)
     del a16, b16, a8, b8, ref
     torch.cuda.empty_cache()

@@ -3,7 +3,7 @@ import os
 import torch
 from torch.utils.cpp_extension import load
 
-__all__ = ["matmul", "matmul_fp8"]
+__all__ = ["matmul", "matmul_fp8", "matmul_fp8_blockwise", "quant_fp8_activation", "quant_fp8_weight"]
 
 REMOVE_NVCC_FLAGS = [
     "-D__CUDA_NO_HALF_OPERATORS__",
@@ -64,9 +64,59 @@ def matmul_fp8(a, b, scale_a=None, scale_b=None):
     return gemm_l40s.forward_fp8(a, b, sa, sb)
 
 
+# Allocating a fresh ones(1) per call costs two extra kernel launches, which is ~18us --
+# more than a third of the GEMM itself at M=1024 (measured: 67.6us vs 49.6us for the same
+# kernel). Default and float scales are tiny and immutable, so cache them per device.
+_scale_cache = {}
+
+
 def _as_scale(s, device):
     if s is None:
-        return torch.ones(1, dtype=torch.float32, device=device)
+        s = 1.0
     if not torch.is_tensor(s):
-        return torch.tensor([float(s)], dtype=torch.float32, device=device)
+        key = (device, float(s))
+        t = _scale_cache.get(key)
+        if t is None:
+            t = torch.tensor([float(s)], dtype=torch.float32, device=device)
+            _scale_cache[key] = t
+        return t
     return s.to(device=device, dtype=torch.float32).contiguous().reshape(-1)
+
+
+def matmul_fp8_blockwise(a, b, scale_a, scale_b):
+    """e4m3 GEMM with DeepSeek-V3 / W8A8 blockwise scales -> bf16 (M,N).
+
+    a: (M,K) e4m3, scale_a: (M, K/128) fp32     -- per-token, per-128-K-group
+    b: (N,K) e4m3, scale_b: (N/128, K/128) fp32 -- 128x128 weight blocks
+    Contract: M%128, N%192, K%128. Scales are applied in fp32 during accumulator promotion.
+    """
+    return gemm_l40s.forward_fp8_blockwise(a, b, scale_a.contiguous(), scale_b.contiguous())
+
+
+_E4M3_MAX = 448.0
+
+
+def quant_fp8_activation(x):
+    """Quantise (M,K) bf16/fp16/fp32 activations to e4m3 with (M, K/128) per-group scales.
+
+    Each 1x128 group is scaled so its absmax lands on e4m3's +-448 ceiling; the GEMM undoes
+    the scale in fp32. Returns (x_fp8, scale) with scale ready for matmul_fp8_blockwise.
+    """
+    m, k = x.shape
+    assert k % 128 == 0, f"K={k} must be a multiple of 128"
+    g = x.float().reshape(m, k // 128, 128)
+    amax = g.abs().amax(dim=-1).clamp_min(1e-12)
+    scale = amax / _E4M3_MAX                       # dequant scale
+    q = (g / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).reshape(m, k)
+    return q, scale.contiguous()
+
+
+def quant_fp8_weight(w):
+    """Quantise (N,K) weights to e4m3 with (N/128, K/128) 128x128 block scales."""
+    n, k = w.shape
+    assert n % 128 == 0 and k % 128 == 0, f"(N,K)=({n},{k}) must be multiples of 128"
+    blk = w.float().reshape(n // 128, 128, k // 128, 128)
+    amax = blk.abs().amax(dim=(1, 3)).clamp_min(1e-12)   # (N/128, K/128)
+    scale = amax / _E4M3_MAX
+    q = (blk / scale[:, None, :, None]).to(torch.float8_e4m3fn).reshape(n, k)
+    return q, scale.contiguous()

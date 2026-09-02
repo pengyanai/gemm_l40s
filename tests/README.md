@@ -95,6 +95,11 @@ CuTe FP8 kernel（`ops.matmul_fp8`）的门在同一文件的下半部分：对�
 的累加精度只有 ~2⁻¹³/步。旧的 4-ulp 门放过了它；现在的门不会。
 另有 `test_fp8_tensor_core_internal_precision` 把单条 mma 内部的对消行为记录进测试日志。
 
+blockwise 路径（`matmul_fp8_blockwise`）的门：分块 fp32 参考、**power-of-two scale + one-hot
+的零容差门**（把 kb / n-block / 坐标三重索引全部钉死，扫过每个 k 块）、uniform scale 时与
+per-tensor kernel 逐位相同（FMA 路对 FADD 路）、outlier 隔离门（一个 3000 的激活离群值下
+blockwise 的平均误差必须比 per-tensor 好 ≥4×——这是 blockwise 存在的理由本身）、契约门。
+
 ### 零容差的结构门是最强的一层
 
 `test_bf16.py::test_bf16_one_hot_is_exact` 和 `test_fp16_structural.py` 里，

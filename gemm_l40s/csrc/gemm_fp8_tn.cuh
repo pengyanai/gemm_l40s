@@ -352,6 +352,203 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
   }
 }
 
+// Blockwise-scaled variant (DeepSeek-V3 / vLLM W8A8 scheme):
+//
+//   D[m,n] = sum_kb  sa[m, kb] * sb[n/128, kb] * ( sum_{k in block kb} A[m,k] * B[n,k] )
+//
+//   sa: (M, K/128)      per-token, per-128-K-group activation scales
+//   sb: (N/128, K/128)  128x128 weight-block scales
+//
+// The scale multiply rides on the fp32 promotion that rule 4 requires anyway: instead of
+// promoting with FADD, promote with FMA against the enclosing 128-K block's combined scale.
+// Distributivity makes the promotion interval independent of the scale block size --
+// (p1 + p2) * s == p1 * s + p2 * s -- so the non-spilling 64-K interval works as long as
+// each promotion window lies inside one scale block. Enforced: promotion happens exactly at
+// each k-tile boundary (kPromoteSteps == kTileK/32) and kTileK divides 128.
+//
+// kTileN = 192 spans 1.5 weight blocks, so the n -> n/128 mapping is not affine within a CTA
+// tile; per-element coordinates come from an identity tensor (register-free index math) and
+// the two scale loads per element hit a handful of distinct L1 lines per warp.
+template <typename Config>
+__global__ void __launch_bounds__(Config::kThreadNum)
+gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
+                      const float *sa, const float *sb, int m, int n, int k) {
+  using namespace cute;
+  using TIn = typename Config::TIn;
+  using TOut = typename Config::TOut;
+  using SmemLayoutA = typename Config::SmemLayoutA;
+  using SmemLayoutB = typename Config::SmemLayoutB;
+  using SmemLayoutC = typename Config::SmemLayoutC;
+  using TiledMMA = typename Config::MMA;
+  using S2RCopyAtomA = typename Config::S2RCopyAtomA;
+  using S2RCopyAtomB = typename Config::S2RCopyAtomB;
+  using G2SCopyA = typename Config::G2SCopyA;
+  using G2SCopyB = typename Config::G2SCopyB;
+  using R2SCopyAtomC = typename Config::R2SCopyAtomC;
+  using S2GCopyC = typename Config::S2GCopyC;
+
+  constexpr int kTileM = Config::kTileM;
+  constexpr int kTileN = Config::kTileN;
+  constexpr int kTileK = Config::kTileK;
+  constexpr int kStage = Config::kStage;
+  constexpr int kScaleBlk = 128;
+  static_assert(Config::kPromoteSteps == kTileK / 32,
+                "blockwise kernel promotes exactly at k-tile boundaries");
+  static_assert(kScaleBlk % kTileK == 0, "scale block must be a whole number of k-tiles");
+
+  extern __shared__ __align__(128) char smem_raw[];
+  TIn *Ashm = reinterpret_cast<TIn *>(smem_raw);
+  TIn *Bshm = Ashm + cute::cosize(SmemLayoutA{});
+
+  int idx = threadIdx.x;
+  int ix = blockIdx.x;
+  int iy = blockIdx.y;
+  const int kb_stride = k / kScaleBlk;   // columns of both scale tensors
+
+  Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(m, k), make_stride(k, Int<1>{}));
+  Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr), make_shape(n, k), make_stride(k, Int<1>{}));
+  Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
+
+  Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}), make_coord(iy, _));
+  Tensor gB = local_tile(B, make_tile(Int<kTileN>{}, Int<kTileK>{}), make_coord(ix, _));
+  Tensor gD = local_tile(D, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+
+  // global (m, n) coordinate of every accumulator element, as index arithmetic (no registers)
+  Tensor cD = make_identity_tensor(make_shape(m, n));
+  Tensor gcD = local_tile(cD, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+
+  auto sA = make_tensor(make_smem_ptr(Ashm), SmemLayoutA{});
+  auto sB = make_tensor(make_smem_ptr(Bshm), SmemLayoutB{});
+
+  TiledMMA tiled_mma;
+  auto thr_mma = tiled_mma.get_slice(idx);
+  auto tCrA = thr_mma.partition_fragment_A(gA(_, _, 0));
+  auto tCrB = thr_mma.partition_fragment_B(gB(_, _, 0));
+  auto tCrD = thr_mma.partition_fragment_C(gD);            // final fp32 accumulator
+  auto tCrAcc = thr_mma.partition_fragment_C(gD);          // tensor-core scratch (rule 4)
+  auto tCcD = thr_mma.partition_C(gcD);                    // (m, n) coordinate per element
+  clear(tCrD);
+  clear(tCrAcc);
+
+  auto s2r_tiled_copy_a = make_tiled_copy_A(S2RCopyAtomA{}, tiled_mma);
+  auto s2r_thr_copy_a = s2r_tiled_copy_a.get_slice(idx);
+  auto tAsA = s2r_thr_copy_a.partition_S(sA);
+  auto tCrA_view = s2r_thr_copy_a.retile_D(tCrA);
+
+  auto s2r_tiled_copy_b = make_tiled_copy_B(S2RCopyAtomB{}, tiled_mma);
+  auto s2r_thr_copy_b = s2r_tiled_copy_b.get_slice(idx);
+  auto tBsB = s2r_thr_copy_b.partition_S(sB);
+  auto tCrB_view = s2r_thr_copy_b.retile_D(tCrB);
+
+  G2SCopyA g2s_tiled_copy_a;
+  auto g2s_thr_copy_a = g2s_tiled_copy_a.get_slice(idx);
+  auto tAgA_copy = g2s_thr_copy_a.partition_S(gA);
+  auto tAsA_copy = g2s_thr_copy_a.partition_D(sA);
+
+  G2SCopyB g2s_tiled_copy_b;
+  auto g2s_thr_copy_b = g2s_tiled_copy_b.get_slice(idx);
+  auto tBgB_copy = g2s_thr_copy_b.partition_S(gB);
+  auto tBsB_copy = g2s_thr_copy_b.partition_D(sB);
+
+  int itile_to_read = 0;
+  int ismem_read = 0;
+  int ismem_write = 0;
+
+#pragma unroll
+  for (int istage = 0; istage < kStage - 1; ++istage) {
+    cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, istage), tAsA_copy(_, _, _, istage));
+    cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, istage), tBsB_copy(_, _, _, istage));
+    cp_async_fence();
+    ++itile_to_read;
+    ++ismem_write;
+  }
+  cp_async_wait<kStage - 2>();
+  __syncthreads();
+
+  int ik = 0;
+  cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik, ismem_read), tCrA_view(_, _, ik));
+  cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik, ismem_read), tCrB_view(_, _, ik));
+
+  int ntile = k / kTileK;
+#pragma unroll 1
+  for (int itile = 0; itile < ntile; ++itile) {
+    int nk = size<2>(tCrA);
+#pragma unroll
+    for (int ik = 0; ik < nk; ++ik) {
+      int ik_next = (ik + 1) % nk;
+      if (ik == nk - 1) {
+        cp_async_wait<kStage - 2>();
+        __syncthreads();
+        ismem_read = (ismem_read + 1) % kStage;
+      }
+      cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik_next, ismem_read), tCrA_view(_, _, ik_next));
+      cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik_next, ismem_read), tCrB_view(_, _, ik_next));
+      if (ik == 0) {
+        if (itile_to_read < ntile) {
+          cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, itile_to_read), tAsA_copy(_, _, _, ismem_write));
+          cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, itile_to_read), tBsB_copy(_, _, _, ismem_write));
+          ++itile_to_read;
+          ismem_write = (ismem_write + 1) % kStage;
+        }
+        cp_async_fence();
+      }
+      cute::gemm(tiled_mma, tCrAcc, tCrA(_, _, ik), tCrB(_, _, ik), tCrAcc);
+    }
+    // promote this k-tile's partial sums with the enclosing 128-K block's scales (FMA)
+    {
+      const int kb = (itile * kTileK) / kScaleBlk;
+      const float *sa_kb = sa + kb;   // sa[m, kb] at m * kb_stride + kb
+      const float *sb_kb = sb + kb;   // sb[nb, kb] at nb * kb_stride + kb
+#pragma unroll
+      for (int i = 0; i < size(tCrD); ++i) {
+        auto c = tCcD(i);
+        const float s = __ldg(sa_kb + get<0>(c) * kb_stride) *
+                        __ldg(sb_kb + (get<1>(c) / kScaleBlk) * kb_stride);
+        tCrD(i) = fmaf(tCrAcc(i), s, tCrD(i));
+      }
+      clear(tCrAcc);
+    }
+  }
+
+  // epilogue: fp32 -> bf16 -> smem -> 16B stores (identical to gemm_fp8_tn)
+  TOut *Cshm = reinterpret_cast<TOut *>(smem_raw + ismem_read * Config::kStageBytesA);
+  auto sC = make_tensor(make_smem_ptr(Cshm), SmemLayoutC{});
+
+  auto r2s_tiled_copy_c = make_tiled_copy_C(R2SCopyAtomC{}, tiled_mma);
+  auto r2s_thr_copy_c = r2s_tiled_copy_c.get_slice(idx);
+  auto tCrC_r2s = r2s_thr_copy_c.retile_S(tCrD);
+  auto tCsC_r2s = r2s_thr_copy_c.partition_D(sC);
+
+  S2GCopyC s2g_tiled_copy_c;
+  auto s2g_thr_copy_c = s2g_tiled_copy_c.get_thread_slice(idx);
+  auto tCsC_s2g = s2g_thr_copy_c.partition_S(sC);
+  auto tCgC_s2g = s2g_thr_copy_c.partition_D(gD);
+
+  auto tCgC_s2gx = group_modes<1, 3>(tCgC_s2g);
+  auto tCrC_r2sx = group_modes<1, 3>(tCrC_r2s);
+
+  int step = size<3>(tCsC_r2s);
+#pragma unroll
+  for (int i = 0; i < size<1>(tCrC_r2sx); i += step) {
+#pragma unroll
+    for (int j = 0; j < step; ++j) {
+      auto src = tCrC_r2sx(_, i + j);
+      auto t = make_tensor_like<TOut>(src);
+#pragma unroll
+      for (int e = 0; e < size(src); ++e) {
+        t(e) = TOut(src(e));
+      }
+      cute::copy(r2s_tiled_copy_c, t, tCsC_r2s(_, 0, 0, j));
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < step; ++j) {
+      cute::copy(s2g_tiled_copy_c, tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
+    }
+    __syncthreads();
+  }
+}
+
 // Host-side launch helper shared by the shipped entry point and bench/variants_fp8.cu.
 template <typename Config>
 inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torch::Tensor &b,
@@ -382,4 +579,36 @@ inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torc
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
       scale_a.data_ptr<float>(), scale_a.numel() == 1 ? 0 : 1,
       scale_b.data_ptr<float>(), scale_b.numel() == 1 ? 0 : 1, m, n, k);
+}
+
+template <typename Config>
+inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
+                                      const torch::Tensor &b, const torch::Tensor &scale_a,
+                                      const torch::Tensor &scale_b) {
+  const int m = a.size(0), k = a.size(1), n = b.size(0);
+  TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
+              "gemm_fp8_blockwise expects float8_e4m3fn inputs");
+  TORCH_CHECK(a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous(),
+              "gemm_fp8_blockwise expects contiguous CUDA tensors; A is (M,K), B is (N,K)");
+  TORCH_CHECK(b.size(1) == k, "K mismatch: A is (", m, ",", k, "), B is (", n, ",", b.size(1), ")");
+  TORCH_CHECK(k % 128 == 0, "blockwise scales use 128-wide K groups; K=", k, " is not a multiple");
+  TORCH_CHECK(m % Config::kTileM == 0 && n % Config::kTileN == 0 && k % Config::kTileK == 0,
+              "gemm_fp8_blockwise requires M%", Config::kTileM, "==0, N%", Config::kTileN,
+              "==0, K%", Config::kTileK, "==0; got ", m, "x", n, "x", k);
+  const int kb = k / 128, nb = (n + 127) / 128;
+  TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_a.is_cuda() && scale_a.is_contiguous() &&
+              scale_a.dim() == 2 && scale_a.size(0) == m && scale_a.size(1) == kb,
+              "scale_a must be a contiguous float32 (M, K/128) tensor, got ", scale_a.sizes());
+  TORCH_CHECK(scale_b.scalar_type() == at::kFloat && scale_b.is_cuda() && scale_b.is_contiguous() &&
+              scale_b.dim() == 2 && scale_b.size(0) == nb && scale_b.size(1) == kb,
+              "scale_b must be a contiguous float32 (ceil(N/128), K/128) tensor, got ", scale_b.sizes());
+  TORCH_CHECK(d.scalar_type() == at::kBFloat16 && d.size(0) == m && d.size(1) == n && d.is_contiguous(),
+              "output must be a contiguous bf16 (M,N) tensor");
+
+  auto kern = gemm_fp8_blockwise_tn<Config>;
+  cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+  dim3 grid(n / Config::kTileN, m / Config::kTileM);
+  kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
+      d.data_ptr(), a.data_ptr(), b.data_ptr(),
+      scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), m, n, k);
 }

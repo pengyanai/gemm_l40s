@@ -194,13 +194,34 @@ y = matmul_fp8(a8, b8, scale_a=sa, scale_b=sb)     # sa: float 或 (M,)；sb: fl
 ```
 契约：M%128、N%192、K%64；e4m3 contiguous；scale 为 float32。不满足时 `TORCH_CHECK` 明确失败。
 
-### 还没做的：128×128 blockwise scale
+### 128×128 blockwise scale（已落地）
 
-现在的 scale 粒度是 per-tensor / per-row / per-col（W8A8 常用的 per-token × per-channel）。
-DeepSeek-V3 式的 128×128 block scale 需要在 K 循环内按 block 换 scale——正好和 promotion
-的节奏一致（每 128 K 提升一次时顺便乘 scale，即 CUTLASS `GmmaFP8Accumulation::scale_if_needed`
-的做法），但那要用 P4 间隔，而 P4 在 128×192 上溢出。要做 blockwise 得先解决寄存器：
-换成 128×128 8 warp（acc 64×2=128）或把 scale 乘法改到 promotion 时做 `fma`。
+`ops.matmul_fp8_blockwise(a8, b8, scale_a, scale_b)`——DeepSeek-V3 / vLLM W8A8 的量化方案：
+activation 按 **1×128** 组（`scale_a: (M, K/128)`）、weight 按 **128×128** 块
+（`scale_b: (N/128, K/128)`）。配套 `quant_fp8_activation` / `quant_fp8_weight` 两个量化助手。
+
+上次记录的"需 P4 间隔 → 寄存器溢出"死结其实不存在——**分配律解开了它**：
+`(p1 + p2)·s = p1·s + p2·s`，只要一个 128-K scale 块内的每次 promotion 用同一个 scale，
+promotion 间隔与 scale 块大小无关。于是 blockwise 就是把 P2 promotion 的 FADD 换成 FMA：
+
+```cpp
+const int kb = (itile * kTileK) / 128;               // 本 k-tile 所属的 scale 块
+for i in accumulators:
+  auto c = tCcD(i);                                  // identity tensor 给出的 (m, n) 全局坐标
+  float s = sa[get<0>(c) * KB + kb] * sb[(get<1>(c) / 128) * KB + kb];
+  tCrD(i) = fmaf(tCrAcc(i), s, tCrD(i));             // FADD -> FMA，寄存器占用不变
+clear(tCrAcc);
+```
+
+kTileN=192 横跨 1.5 个 weight 块，`n → n/128` 在 CTA tile 内不是仿射映射——用
+`make_identity_tensor` + `partition_C` 拿每个累加器元素的全局坐标（纯下标算术，零寄存器），
+两次 scale load 落在每 warp 少数几条 L1 line 上。
+
+实测开销：**+26-29% vs per-tensor 路径**（1024×3072×3072：68.2us vs 52.6us；
+4096×3072×3072：260.1us vs 206.2us；`bench/data/fp8_blockwise_bench.log`）——每次 promotion 每线程 96×(2 LDG + FMUL) 的代价。
+仍快于 `torch._scaled_mm`（4096 上 265.6 vs 228.0 的 blockwise 语义它还不支持——
+`_scaled_mm` 的 228.0us 是 per-tensor 的）。可优化方向：按 (m 行, n 块) 去重后缓存进寄存器
+（每线程 8 行 + ≤3 个 n 块 → 每次 promotion 只需 ~11 次 LDG 而非 192 次）。
 
 ## P2-2 Split-K / Stream-K
 

@@ -27,7 +27,15 @@ from gemm_l40s.ops import matmul, matmul_fp8
 c = matmul(a, b)                          # fp16: a:(M,K) b:(N,K) contiguous -> fp16
 c = matmul(a, b, bias=bias)               # bias:(N,)
 y = matmul_fp8(a8, b8, scale_a, scale_b)  # e4m3 -> bf16; scale: float / (M,) / (N,)
+
+from gemm_l40s.ops import matmul_fp8_blockwise, quant_fp8_activation, quant_fp8_weight
+a8, sa = quant_fp8_activation(x)          # (M,K) -> e4m3 + (M, K/128) 组 scale
+b8, sb = quant_fp8_weight(w)              # (N,K) -> e4m3 + (N/128, K/128) 块 scale
+y = matmul_fp8_blockwise(a8, b8, sa, sb)  # DeepSeek-V3 / W8A8 blockwise -> bf16
 ```
+
+blockwise 的 scale 骑在 rule-4 的 fp32 promotion 上（FADD→FMA，寄存器不变），
+开销 +26-29%，uniform scale 时与 per-tensor 路径逐位相同。
 
 > **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是
 > **128 / 192 / 64**。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
@@ -133,7 +141,7 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
 | P0 | 三处硬编码参数化（warp 网格 + 两处 copy 布局 + 类型擦除 smem） | 解锁后面全部优化 |
 | P1 | tile 分发表（按定律 1 选） | 小 shape **+74%**，大 shape +8~14% |
 | P1 | bf16 走 8 warp（按定律 2） | 0.40-0.58× → **0.94-1.37×** cuBLAS |
-| P2 | ~~FP8 CuTe kernel~~ **已落地**；剩 128×128 blockwise scale | 392 TFLOPS，cuBLAS bf16 的 2.4× |
+| P2 | ~~FP8 CuTe kernel + 128×128 blockwise scale~~ **均已落地** | 392 TFLOPS，cuBLAS bf16 的 2.4× |
 | P2 | Split-K / Stream-K | M=256 时 SM 空转 78%，可拿 1.5×+ |
 
 已实测确认**无效**的方向：L2 group-M rasterization（L40S 有 96MB L2，装得下整个 B）、
