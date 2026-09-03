@@ -3,15 +3,23 @@
 按性价比排序。每项给出**改什么、怎么改、收益多少**。收益数字全部来自
 [BENCHMARK.md](BENCHMARK.md) 的 L40S 实测。
 
-| 优先级 | 事项 | 收益 | 依赖 |
-|---|---|---|---|
-| [P0-1](#p0-1-形状契约) | 形状契约：断言 → predication | 静默错误变明确失败 | — |
-| [P0-2](#p0-2-参数化三处硬编码) | 参数化三处硬编码 | 解锁后面全部优化 | — |
-| [P1-1](#p1-1-tile-分发表) | Tile 分发表 | 小 shape **+74%**，大 shape +8~14% | P0-2 |
-| [P1-2](#p1-2-bf16-走-8-warp) | bf16 走 8 warp | **0.40-0.58× → 0.94-1.37×** cuBLAS | P0-2 |
-| [P2-1](#p2-1-fp8-blockwise) | **FP8 blockwise（bf16 输出）** | **365 TFLOPS = fp16 的 1.5-1.75×** | 独立 |
-| [P2-2](#p2-2-split-k--stream-k) | Split-K / Stream-K | M=256 上 1.5×+ | 可替代 P1-1 |
-| [P3-1](#p3-1-bias-epilogue-向量化) | bias epilogue 向量化 | ~1.4% | — |
+**目标精度是 bf16（训练）和 FP8（推理）**；fp16 是现有出货路径，不是发展方向。
+路线按此排序。
+
+| 优先级 | 事项 | 精度 | 收益 | 依赖 |
+|---|---|---|---|---|
+| [P0-1](#p0-1-形状契约) | 形状契约：断言 → predication | 全部 | 静默错误变明确失败 | — |
+| [P0-2](#p0-2-参数化三处硬编码) | 参数化三处硬编码 | 全部 | **bf16/fp8 的前置条件** | — |
+| [P1-2](#p1-2-bf16-走-8-warp) | **bf16 走 8 warp** | **bf16** | **0.40-0.58× → 0.94-1.37×** cuBLAS | P0-2 |
+| [P2-1](#p2-1-fp8-blockwise) | **FP8 CuTe kernel（bf16 输出）** — **已落地**，`gemm_fp8_tn.cuh` | **fp8** | **336-392 TFLOPS，`_scaled_mm` 的 1.02-1.62×，cuBLAS bf16 的 1.56-2.40×** | 独立 |
+| [P1-1](#p1-1-tile-分发表) | Tile 分发表 | 全部 | 小 shape **+74%**，大 shape +8~14% | P0-2 |
+| [P2-2](#p2-2-split-k--stream-k) | Split-K / Stream-K | 全部 | M=256 上 1.5×+ | 可替代 P1-1 |
+| [P3-1](#p3-1-bias-epilogue-向量化) | bias epilogue 向量化 | fp16 | ~1.4% | — |
+
+P0-2 之所以是 bf16 和 FP8 的共同前置：两者都必须改 warp 网格
+（bf16 为了不溢出，FP8 因为 atom 的 K 从 16 变 32），而改 warp 网格就会改变
+`kMmaPM/kMmaPN`，进而改变 epilogue 的线程布局——写错是**静默算错**。
+[`tests/test_bf16.py`](../tests/test_bf16.py) 的零容差 one-hot 门就是为此存在。
 
 ---
 
@@ -154,64 +162,66 @@ wave 对齐叠加上来的，属于 P1-1 的功劳。
 
 ## P2-1 FP8 blockwise
 
-**L40S 上最大的一块肉，也是升级到 CUTLASS 4.7.1 唯一真正的理由。**
+**状态：CuTe FP8 kernel 已落地**（`gemm_l40s/csrc/gemm_fp8_tn.cuh`，入口 `ops.matmul_fp8`），
+per-tensor 与 per-row/per-column scale 都支持；128×128 blockwise scale 尚未做（见文末）。
 
-实测 `torch._scaled_mm`（e4m3）在这台 L40S 上的天花板：
+### 实测（L40S，bf16 输出，`bench/data/fp8_sweep.log`）
 
-| shape | fp16 | fp8 | 加速 |
-|---|---|---|---|
-| 1024×3072×3072 | 125.1us / 154.5 TF | 82.5us / **234.4 TF** | 1.52× |
-| 4096×3072×3072 | 332.3us / 232.6 TF | 211.5us / **365.5 TF** | 1.57× |
-| 4096×6144×6144 | 1433.7us / 215.7 TF | 871.8us / **354.7 TF** | 1.64× |
-| 8192×12288×3072 | 3290.9us / 187.9 TF | 1876.8us / **329.5 TF** | 1.75× |
+| M×N×K | cuBLAS bf16 | `torch._scaled_mm` | **本 kernel（128×192 8w P2）** | vs `_scaled_mm` | vs cuBLAS bf16 |
+|---|---|---|---|---|---|
+| 1024×3072×3072 | 118.1us | 79.6us / 243 TF | **49.2us / 392 TF** | **1.62×** | **2.40×** |
+| 4096×3072×3072 | 318.4us | 213.4us / 362 TF | **204.2us / 379 TF** | 1.04× | 1.56× |
+| 4096×6144×6144 | 1438.2us | 891.6us / 347 TF | **848.3us / 365 TF** | 1.05× | 1.70× |
+| 8192×12288×3072 | 3021.6us | 1880.3us / 329 TF | **1840.4us / 336 TF** | 1.02× | 1.64× |
 
-**365 TFLOPS 比这份 kernel 的最好成绩（242 TFLOPS）还高 51%。**
+精度与 `_scaled_mm` 同级（对量化参考 maxerr 7.88e-3 vs 7.92e-3）。
 
-### 路线 A：直接用 CUTLASS 的成品（推荐先做这条验证收益）
+### 原理上的两件事（完整推导见 [KERNEL_ANATOMY §6](KERNEL_ANATOMY.md)、[DESIGN_RULES 定律 4](DESIGN_RULES.md)）
 
-4.7.1 里有现成的 SM89 配置，**FP8 输入 + f32 累加 + bf16 输出**，
-就是 DeepSeek-V3 那套 128×128 blockwise scaling：
+1. **从 fp16 kernel 到 e4m3 只改五处**：MMA 原子（layout 与 int8 相同，ldmatrix 分区照搬）、
+   `kTileK` 32→64、swizzle `<3,3,3>`→`<3,4,3>`（字节级等价）、G2S 布局按参数推、累加 promotion。
+2. **sm_89 fp8 tensor core 的累加不是全精度 fp32**（~2⁻¹³/步）。必须把部分和定期 FADD 进
+   fp32 寄存器。每 64 K 提升一次只慢 3.5% 且不溢出；每 128 K（与 CUTLASS 逐位相同）会溢出慢 18%。
+
+### 用法
+
+```python
+from gemm_l40s.ops import matmul_fp8
+a8 = a.to(torch.float8_e4m3fn)                     # (M,K)
+b8 = w.to(torch.float8_e4m3fn)                     # (N,K)
+y = matmul_fp8(a8, b8)                             # bf16 (M,N), scale 1
+y = matmul_fp8(a8, b8, scale_a=sa, scale_b=sb)     # sa: float 或 (M,)；sb: float 或 (N,)
+```
+契约：M%128、N%192、K%64；e4m3 contiguous；scale 为 float32。不满足时 `TORCH_CHECK` 明确失败。
+
+### 128×128 blockwise scale（已落地）
+
+`ops.matmul_fp8_blockwise(a8, b8, scale_a, scale_b)`——DeepSeek-V3 / vLLM W8A8 的量化方案：
+activation 按 **1×128** 组（`scale_a: (M, K/128)`）、weight 按 **128×128** 块
+（`scale_b: (N/128, K/128)`）。配套 `quant_fp8_activation` / `quant_fp8_weight` 两个量化助手。
+
+上次记录的"需 P4 间隔 → 寄存器溢出"死结其实不存在——**分配律解开了它**：
+`(p1 + p2)·s = p1·s + p2·s`，只要一个 128-K scale 块内的每次 promotion 用同一个 scale，
+promotion 间隔与 scale 块大小无关。于是 blockwise 就是把 P2 promotion 的 FADD 换成 FMA：
 
 ```cpp
-// 见 test/unit/gemm/device/gemm_f8t_f8n_bf16t_tensor_op_f32_blockwise_sm89.cu
-using ElementA = cutlass::float_e4m3_t;
-using ElementB = cutlass::float_e4m3_t;
-using ElementOutput = cutlass::bfloat16_t;          // 外部接口仍是 bf16
-using ElementAccumulator = float;
-int const kScaleBlock = 128;
-
-using Gemm = cutlass::gemm::device::GemmBlockwise<
-    ElementA, LayoutA, ElementB, LayoutB, ElementOutput, LayoutC,
-    ElementAccumulator, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm89,
-    cutlass::gemm::GemmShape<64, 128, 128>,      // threadblock
-    cutlass::gemm::GemmShape<64,  64, 128>,      // warp
-    cutlass::gemm::GemmShape<16,   8,  32>,      // mma（注意 K=32，不是 16）
-    float, LayoutScale, kScaleBlock,
-    EpilogueOutputOp, ThreadblockSwizzle, /*stages=*/3, 16, 16, false,
-    cutlass::arch::OpMultiplyAdd>;
+const int kb = (itile * kTileK) / 128;               // 本 k-tile 所属的 scale 块
+for i in accumulators:
+  auto c = tCcD(i);                                  // identity tensor 给出的 (m, n) 全局坐标
+  float s = sa[get<0>(c) * KB + kb] * sb[(get<1>(c) / 128) * KB + kb];
+  tCrD(i) = fmaf(tCrAcc(i), s, tCrD(i));             // FADD -> FMA，寄存器占用不变
+clear(tCrAcc);
 ```
 
-**关键点：接口可以继续是 bf16。** 不需要改模型的 dtype，只在 GEMM 内部走 FP8。
+kTileN=192 横跨 1.5 个 weight 块，`n → n/128` 在 CTA tile 内不是仿射映射——用
+`make_identity_tensor` + `partition_C` 拿每个累加器元素的全局坐标（纯下标算术，零寄存器），
+两次 scale load 落在每 warp 少数几条 L1 line 上。
 
-### 路线 B：把 FP8 原子换进本仓的 CuTe config（要自定义 epilogue 时才做）
-
-```cpp
-using mma_op = cute::SM89_16x8x32_F32E4M3E4M3F32_TN;   // f32 累加
-// 或 cute::SM89_16x8x32_F16E4M3E4M3F16_TN             // f16 累加，更快但精度更险
-```
-
-需要连带调整的：
-
-| 项 | 变化 |
-|---|---|
-| `kTileK` | atom 的 K 从 16 变 32 → `kTileK` 至少 64 |
-| `SmemLayoutAtom` | `Swizzle<3,3,3>` 的参数按 1 字节元素重推（原来是按 2 字节 half 算的） |
-| `S2RCopyAtom` | `ldmatrix` 的 layout 要按 fp8 重算 |
-| scale 的处理 | per-tensor / per-block scale 融进 epilogue —— 正好用得上 stride-0 广播那个技巧 |
-
-**建议先做路线 A 拿到真实收益数字，再决定要不要投路线 B。**
-
----
+实测开销：**+26-29% vs per-tensor 路径**（1024×3072×3072：68.2us vs 52.6us；
+4096×3072×3072：260.1us vs 206.2us；`bench/data/fp8_blockwise_bench.log`）——每次 promotion 每线程 96×(2 LDG + FMUL) 的代价。
+仍快于 `torch._scaled_mm`（4096 上 265.6 vs 228.0 的 blockwise 语义它还不支持——
+`_scaled_mm` 的 228.0us 是 per-tensor 的）。可优化方向：按 (m 行, n 块) 去重后缓存进寄存器
+（每线程 8 行 + ≤3 个 n 块 → 每次 promotion 只需 ~11 次 LDG 而非 192 次）。
 
 ## P2-2 Split-K / Stream-K
 

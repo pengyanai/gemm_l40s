@@ -155,3 +155,67 @@ for (i = 0; i < size(tCrD); i++) tCrD(i) = tCrD(i) + tCgBias(i);                
 | Epilogue SMEM 中转（1.3） | ★★★★ 抄，且 smem 复用技巧很实用 |
 | TiledMMA 拼装（2） | ★★★ 抄结构，但 warp 网格要开放成参数（见 [定律 2](DESIGN_RULES.md)） |
 | stride-0 bias 广播（3） | ★★★★ 抄，做任意 per-channel 参数的融合都用得上 |
+
+---
+
+## 6. FP8 kernel（`gemm_fp8_tn.cuh`）：从 fp16 kernel 到 e4m3 改了什么
+
+结构刻意与 `gemm_tn.cu` 保持一致（同样的多级 `cp.async` 流水、`ldmatrix`、smem 中转 epilogue），
+可以逐行对照。1 字节元素带来的改动只有五处，每处都能从上面的原理推出来：
+
+| 项 | fp16 kernel | FP8 kernel | 为什么 |
+|---|---|---|---|
+| MMA 原子 | `SM80_16x8x16_F16F16F16F16_TN` | `SM89_16x8x32_F32E4M3E4M3F32_TN` | K 从 16 变 32；operand layout 与 int8 的 `SM80_16x8x32_S32S8S8S32_TN` **完全相同**，所以 `ldmatrix.x4` 的分区照搬 int8 路径即可 |
+| `kTileK` | 32 | 64 | 保持每 stage 两个 K 原子（`nk=2`），寄存器双缓冲结构不变 |
+| smem swizzle | `Swizzle<3,3,3>` on (8, 32) half | `Swizzle<3,4,3>` on (8, 64) e4m3 | **字节级完全相同的置换**：`M=3` 对 half 是 8 元素 = 16 B，对 1 字节元素 16 B = 16 元素 → `M=4`。`ldmatrix` 每线程行读 16 B 与元素类型无关，保住字节级 swizzle就保住了 bank-free |
+| G2S 线程布局 | 写死 `(32, 4)` | `(kThreadNum/(kTileK/16), kTileK/16)`，每线程 16 元素 | 定律 3；并加了 `kTileM/N % 行tiler == 0` 的 `static_assert`——16 warp 时 192 行除不尽 128 行 tiler 实测直接**非法访存** |
+| 累加 | fp16 in tensor core | **fp32 scratch + 定期 FADD 提升** | 见 §6.1，这是 FP8 独有的一层 |
+
+Epilogue 多了一步：scale 在 fp32 里乘完再 cast 到 bf16。`scale_a[M]` / `scale_b[N]` 用
+stride-0 广播张量 + `partition_C` 取到与累加器同分布的视图（和 bias kernel 同一个技巧），
+per-tensor 就是 stride 全 0 的退化情况。
+
+### 6.1 sm_89 fp8 tensor core 不是全精度 fp32 累加
+
+第一版 kernel 直接用 tensor core 累加，对量化参考的 maxerr 是 `torch._scaled_mm` 的 **2 倍**
+（1.58e-2 vs 7.92e-3）。最差元素：ref=2.250206，`_scaled_mm`=2.2500，我们=**2.2344**——
+fp32 累加器本身偏离 ≥2e-4，相对 ~2⁻¹³，远超 fp32 舍入。K=3072 的 96 次 mma 每次都对
+running sum 做一次有限精度的加法，误差累积到一个 bf16 ulp 就可见了。
+这是 DeepSeek-V3 在 H800 上记录的同一现象，CUTLASS 为此有 `fp8_accumulation.hpp`（sm90）和
+`mma_multistage_blockwise.h` 的 `tmp_accum_`（sm89）。
+
+解法只有一种：**mma 写进一个清零的 scratch 片段，定期用普通 FADD 加进真正的 fp32 累加器**。
+代价是每线程多一份累加器（定律 2 要按 `2 × acc/thread` 算）。实测（128×192 8 warp，1024×3072×3072）：
+
+| `kPromoteSteps` | 含义 | regs | lmem | 延迟 | vs `_scaled_mm` |
+|---|---|---|---|---|---|
+| 0 | 不提升（raw） | 186 | 0 | 47.5us | 1.68×，但误差 2× |
+| **2** | 每 64 K 提升 | 250 | 0 | **49.2us（+3.5%）** | **1.62×**，误差同级 |
+| 4 | 每 128 K 提升 | 255 | 40 B | 58.1us | 与 `_scaled_mm` **逐位相同**（它也是 128 K），但溢出 |
+| −1 | per-atom 4 寄存器 scratch | 198 | 0 | 54.5us | 8 ALU op/mma 反而更贵 |
+
+P2 与 P4 的差别全在寄存器：scratch 生命期越短编译器分配得越好。这也解释了为什么 per-atom
+（寄存器几乎零开销）反而输：它把成本从寄存器搬到了 ALU 发射槽。
+
+**结论**：FP8 kernel 的可用精度取决于 promotion，而 promotion 的可用性取决于寄存器——
+定律 2 在 FP8 下要按两份累加器算，128×192 8 warp（96×2=192）是 255 上限内最大的那个 tile。
+
+### 6.2 blockwise scale 骑在 promotion 上（`gemm_fp8_blockwise_tn`）
+
+DeepSeek-V3 的量化方案要求每个 128-K 块有自己的 scale：
+`D[m,n] = Σ_kb sa[m,kb]·sb[n/128,kb]·(该块内的部分点积)`。
+看起来要在 K 循环里做逐块乘法，但 §6.1 的 promotion 恰好提供了现成的挂点——
+**把 promotion 的 FADD 换成 FMA 就是 blockwise**，寄存器占用一字不变：
+
+- 分配律让 promotion 间隔与 scale 块解耦：64-K 间隔的两次 promotion 用同一个 kb 的 scale，
+  结果与单次 128-K promotion 数学相同（`(p1+p2)·s = p1·s + p2·s`）。
+  上一版结论"blockwise 需要会溢出的 P4 间隔"是错的，不需要。
+- 每元素的 `(m, n)` 全局坐标来自 `make_identity_tensor(shape(M,N))` + `partition_C`——
+  identity tensor 不占寄存器，坐标是纯下标算术。这解决了 kTileN=192 横跨 1.5 个 weight 块、
+  `n → n/128` 在 tile 内非仿射的问题。
+- uniform scale（全 1）时与 per-tensor kernel **逐位相同**（测试
+  `test_blockwise_agrees_with_per_tensor_when_scales_are_uniform` 把 FMA 路钉在 FADD 路上）。
+- 开销：**+26-29% vs per-tensor**（每 promotion 每线程 96×2 次 L1 scale load + FMUL）。
+  去重缓存（8 行 + ≤3 n 块 / 线程）可把 load 数降 ~17×，留作后续优化。
+- 另一个教训进了 `ops.py`：Python 侧每次调用 `torch.ones(1)` 造默认 scale = 两次额外
+  kernel launch ≈ 18us——比 M=1024 的 GEMM 本身还贵三分之一。默认/浮点 scale 按 device 缓存。

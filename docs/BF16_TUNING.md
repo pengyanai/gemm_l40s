@@ -108,10 +108,15 @@ cfg::GemmConfig<cute::bfloat16_t, 128, 192, 32, 3, BF32, /*kWarpM=*/2, /*kWarpN=
 
 ---
 
-## 方案二：FP8 blockwise（收益 1.5-1.75×）
+## 方案二：FP8（已实现，收益 vs cuBLAS bf16 1.56-2.40×）
 
 bf16 的 MMA 速率是硬件定死的，方案一最多把它调到与 cuBLAS 同级。
 **要真正超过，只能换 mma 的数据类型——但外部接口可以继续是 bf16。**
+
+这条路已经走通：`gemm_fp8_tn.cuh` / `ops.matmul_fp8`，e4m3 进、bf16 出，1024×3072×3072 上
+49.2us（cuBLAS bf16 118.1us，`torch._scaled_mm` 79.6us）。实现细节与踩到的累加精度问题见
+[KERNEL_ANATOMY §6](KERNEL_ANATOMY.md) 与 [ROADMAP P2-1](ROADMAP.md#p2-1-fp8-blockwise)。
+下面保留最初的天花板测量与 CUTLASS 成品方案作为对照。
 
 ### 天花板实测（`torch._scaled_mm`，e4m3）
 
