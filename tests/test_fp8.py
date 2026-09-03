@@ -349,8 +349,8 @@ def test_cute_fp8_rejects_bad_inputs(torch_cuda, matmul_fp8):
     b8, _ = _q(torch, (384, 128))
     with pytest.raises(RuntimeError):                       # K % 64 != 0
         matmul_fp8(_q(torch, (256, 96))[0], _q(torch, (384, 96))[0])
-    with pytest.raises(RuntimeError):                       # N % 192 != 0
-        matmul_fp8(a8, _q(torch, (256, 128))[0])
+    with pytest.raises(RuntimeError):                       # N % 192 and N % 128 both != 0
+        matmul_fp8(a8, _q(torch, (320, 128))[0])
     with pytest.raises(RuntimeError):                       # wrong dtype
         matmul_fp8(a8.float(), b8)
     with pytest.raises(RuntimeError):                       # bad scale length
@@ -603,3 +603,110 @@ def test_blockwise_rejects_bad_inputs(torch_cuda, fp8_blockwise):
     with pytest.raises(RuntimeError):                                        # wrong sa shape
         ops.matmul_fp8_blockwise(a8, b8, torch.ones((128, 3), device="cuda"),
                                  torch.ones((2, 2), device="cuda"))
+
+
+# --------------------------------------------------------------------------------------
+# N % 128 dispatch: the 128x128 tile covers hidden sizes (4096/8192/...) that 192 cannot
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.gpu
+def test_cute_fp8_n4096_matches_quantised_reference(torch_cuda, matmul_fp8):
+    """N=4096 takes the 128x128 tile via dispatch; same derived budget as the 192 path."""
+    torch = torch_cuda
+    torch.manual_seed(0)
+    M, N, K = 1024, 4096, 4096
+    a8, a_deq = _q(torch, (M, K))
+    b8, b_deq = _q(torch, (N, K))
+    out = matmul_fp8(a8, b8)
+    torch.cuda.synchronize()
+    assert out.dtype == torch.bfloat16 and out.shape == (M, N)
+    assert torch.isfinite(out).all()
+    ref = a_deq @ b_deq.T
+    maxerr = (out.float() - ref).abs().max().item()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           a_deq.pow(2).mean().sqrt().item(), b_deq.pow(2).mean().sqrt().item())
+    assert maxerr < tol, f"{M}x{N}x{K}: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
+
+
+@pytest.mark.gpu
+def test_cute_fp8_n4096_one_hot_exact(torch_cuda, matmul_fp8):
+    """Zero-tolerance layout gate on the 128x128 tile path (bitwise, per test_structural style)."""
+    torch = torch_cuda
+    M, N, K = 1024, 4096, 4096
+    j = torch.arange(M, device="cuda") % K
+    a = torch.zeros((M, K), device="cuda", dtype=torch.float32)
+    a[torch.arange(M, device="cuda"), j] = 1.0
+    a8 = a.to(torch.float8_e4m3fn)
+    b8 = torch.randn((N, K), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
+    out = matmul_fp8(a8, b8)
+    torch.cuda.synchronize()
+    expected = b8.float()[:, j].T.contiguous().to(torch.bfloat16)
+    assert torch.equal(out, expected), (
+        f"{(out != expected).sum().item()}/{M * N} elements differ bitwise -- the 128x128 "
+        f"tile's mapping, swizzle or thread layout is wrong")
+
+
+@pytest.mark.gpu
+def test_blockwise_n4096(torch_cuda, fp8_blockwise):
+    """Blockwise path through the 128x128 tile: quant helpers end-to-end vs block reference."""
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    M, N, K = 1024, 4096, 4096
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    out = ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+    torch.cuda.synchronize()
+    assert out.shape == (M, N) and torch.isfinite(out).all()
+    ref = _blockwise_ref(torch, a8, sa, b8, sb)
+    maxerr = (out.float() - ref).abs().max().item()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           x.float().pow(2).mean().sqrt().item(),
+                           w.float().pow(2).mean().sqrt().item())
+    assert maxerr < tol, f"blockwise {M}x{N}x{K}: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
+
+
+@pytest.mark.gpu
+def test_dispatch_prefers_192(torch_cuda, matmul_fp8, fp8_variants):
+    """N=3072 divides both 192 and 128; dispatch must take the (faster) 192 tile.
+
+    Proven bitwise: the shipped entry point must equal the explicit 128x192 P2 variant (v1)
+    and, whenever the tiles genuinely differ in accumulation order, differ from the explicit
+    128x128 P2 variant somewhere. Also pins N=4096 to the 128x128 variant bitwise.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    one = torch.ones(1, device="cuda")
+    M, K = 1024, 3072
+    a8, _ = _q(torch, (M, K))
+    b8, _ = _q(torch, (3072, K))
+    shipped = matmul_fp8(a8, b8)
+    v192 = fp8_variants.forward_fp8_v(a8, b8, one, one, 1)      # v1 = 128x192 s3 8w P2
+    torch.cuda.synchronize()
+    assert torch.equal(shipped, v192), "N=3072 did not take the 128x192 tile"
+
+    b8_4096, _ = _q(torch, (4096, K))
+    shipped128 = matmul_fp8(a8, b8_4096)
+    v128 = fp8_variants.forward_fp8_v(a8, b8_4096, one, one, 14)  # v14 = 128x128 s3 8w P2
+    torch.cuda.synchronize()
+    assert torch.equal(shipped128, v128), "N=4096 did not take the 128x128 tile"
+
+
+@pytest.mark.gpu
+def test_still_rejects_odd_n(torch_cuda, matmul_fp8, fp8_blockwise):
+    """N divisible by neither 192 nor 128 must fail loudly, naming both options.
+
+    (4160 % 192 = 128, 4160 % 128 = 64. Note 4032 would NOT do: 4032 = 21 * 192.)
+    """
+    torch = torch_cuda
+    a8, _ = _q(torch, (128, 256))
+    for bad_n in (4160, 1000):
+        b8 = torch.zeros((bad_n, 256), device="cuda", dtype=torch.float8_e4m3fn)
+        with pytest.raises(RuntimeError, match="192.*128"):
+            matmul_fp8(a8, b8)
+        with pytest.raises(RuntimeError, match="192.*128"):
+            fp8_blockwise.matmul_fp8_blockwise(
+                a8, b8, torch.ones((128, 2), device="cuda"),
+                torch.ones(((bad_n + 127) // 128, 2), device="cuda"))

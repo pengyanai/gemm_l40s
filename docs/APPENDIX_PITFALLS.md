@@ -1,0 +1,29 @@
+# 附录：负结果与避坑速查
+
+每条一行：现象 → 根因 → 规避。只留关键特征；数字与完整现场在"证据"列的日志/文档里。
+正文各 md 中的负向内容均收拢至此。
+
+| # | 现象 | 根因 | 规避 | 证据 |
+|---|---|---|---|---|
+| 1 | L2 group-M rasterization 无收益，大 shape 反慢 4-8% | L40S 96MB L2 装得下整个 B；A 已沿 grid.x 天然复用 | 别做；A100/H100 的经验不迁移 | `round2_bf16_swizzle.log` |
+| 2 | "fp16 累加比 f32 快 2.2×"是假象 | 对照组 f32acc 寄存器溢出（255+256B lmem）；无溢出对照仅 1.06× | 做累加位宽 A/B 前先查 `lmem` | `round1_full.log`，[定律 2](DESIGN_RULES.md) |
+| 3 | 16-warp 全配置溢出 + 全 shape 落后 | `__launch_bounds__(512)` 把寄存器上限压到 128/线程 | promotion 类 kernel ≤8 warp | `fp8_sweep.log` |
+| 4 | 16-warp 下 `illegal memory access` | tile 行数除不尽 G2S 行 tiler `kThreadNum/(kTileK/16)`，cute 静默越界 | `static_assert` 已加进 `gemm_fp8_tn.cuh` | [定律 4](DESIGN_RULES.md) |
+| 5 | per-atom promotion 反而慢（54.5 vs 49.2us） | 8 ALU op/mma，成本从寄存器转移到发射槽 | 用 P2（全片段 scratch，每 64K FADD） | `fp8_sweep.log` |
+| 6 | Triton 全面落后 cuBLAS 13-100%，且写不了 BN=192 | `arange` 必须 2 的幂；而 192 正是 wave 对齐来源 | L40S dense GEMM 用 CuTe 手写 | `triton_autotuned.log` |
+| 7 | arch 8.0↔8.9、CUTLASS 3.5→4.7.1 对现有 kernel 零性能差 | 升级价值只在新原子（`mma_sm89.hpp` FP8、`ZFILL`） | 为 FP8 升级，不为升级而升级 | `round3_cutlass42_sm80_fp8.log` |
+| 8 | `extern __shared__ T shm_data[]` 编译失败 | 模板类型同 TU 无法两种 T 实例化 | `char smem_raw[]` + `reinterpret_cast` | [定律 3](DESIGN_RULES.md) |
+| 9 | 改 warp/kTileK 后**静默算错**（maxerr 7.8e-3 → 4.06，退出码 0） | `(32,4)` 线程布局字面量是巧合，G2S/S2G 语义不同 | 按 [定律 3](DESIGN_RULES.md) 公式推 + `static_assert`；注入验证：10/15 配置被测试门拒绝 | `tests/README.md` |
+| 10 | 非整除 shape 三种死法：M→越界写 147KB；N→静默错 73620 元素；K→misaligned crash | fp16 kernel 无 predication | FP8 路径已有 `TORCH_CHECK`；fp16 见 [ROADMAP P0-1](ROADMAP.md) | `shape_guard_probe.log` |
+| 11 | 提占用率无收益：2 CTA/SM 反慢 8-12%；不溢出时加 warp 慢 6-9% | kernel 访存/流水受限，非延迟受限 | warp 数只在溢出时加（定律 2 的边界） | `round4_bf16_tuning_c471.log` |
+| 12 | e4m3 的 outlier 迷思：3000 的离群值对 per-tensor 无害 | e4m3 是浮点格式，缩放不掉相对精度；动态范围 >3×10⁴ 才下溢进次正规区 | blockwise 防的是极端动态范围，不是一般 outlier | `tests/test_fp8.py` docstring |
+| 13 | Python 包装比 kernel 贵 1/3（67.6 vs 49.6us） | 默认 scale 每调用 `torch.ones(1)`×2 = 两次额外 launch ≈18us | 按 device 缓存（`ops.py` 已修） | `fp8_blockwise_bench.log` |
+| 14 | 编译报 `cusparse.h: No such file` | `ATen/cuda/CUDAContext.h` 连带引入，容器无此头 | 只要 stream 就用 `c10/cuda/CUDAStream.h` | commit `27bed04` |
+| 15 | smem 超限静默变 `ctas_per_sm=0`，运行时才 `LaunchOutOfResources` | 属性查询不报错 | launch 前查 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | [定律 1](DESIGN_RULES.md) |
+| 16 | `kValRepN` 降到 1 编译失败 | `ldmatrix.x4` 强制值级重复 ≥2 | 想降须换 `SM75_U32x2_LDSM_N` | [DESIGN_RULES 附](DESIGN_RULES.md) |
+| 17 | `Biasshm` 声明未用且指向 smem 分配界外 | `kShmSize = max(AB, C)` 不含 bias 区 | 启用前先补 `kShmSize`（[ROADMAP P3-1](ROADMAP.md)） | `gemm_tn.cu` |
+| 18 | kStage/kTileK 盲调正负各半；64×256 tile 全 shape 最差（0.81-0.92×） | 全是 shape 相关参数 | 进 tile 分发表按 [定律 1](DESIGN_RULES.md) 选，不做全局默认 | `round4_bf16_tuning_c471.log` |
+| 19 | Epilogue C 暂存区写坏 A 的 smem | C 复用 sA 一级空间，要求 `kTileM×kTileK ≥ kMmaPM×kMmaPN×kSmemLayoutCBatch` | 不满足时 `kSmemLayoutCBatch=1`（static_assert 已守） | [DESIGN_RULES 附](DESIGN_RULES.md) |
+| 小 M + 大 K 时大 tile 反输 Triton | 128×192 在 M≤256 只铺 16-24 CTA/142 SM，占用不足压过单 CTA 效率 | M≤256 需小 M tile（BLOCK_M=64 级）或 Split-K | `blockwise_ab.log`（128/256×3072×6144: 0.90/0.93×） |
+| 跨轮 bench 绝对值漂移 ~15% | GPU 频率/热状态差异，非代码回归 | 每轮带同一回归 shape，跨轮只比比值不比绝对值 | `fp8_n128_bench.log` vs `fp8_sweep.log` 同点 1.66× vs 1.62× |
+| blockwise 开销随 N 增大 | N=4096 跨 32 个 scale 块（3072 只 24），promotion 的 scale load 更分散 | 预期 +26%(N=3072)~+40%(N=4096)；去重缓存可降 | `fp8_n128_bench.log` |

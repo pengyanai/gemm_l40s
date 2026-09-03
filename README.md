@@ -1,8 +1,13 @@
 # gemm_l40s
 
-L40S (sm_89) 上的 CuTe FP16 GEMM kernel，`D[M,N] = A[M,K] @ B[N,K]^T`（TN 布局）。
+L40S (sm_89) 上的 CuTe GEMM kernel 族，`D[M,N] = A[M,K] @ B[N,K]^T`（TN 布局），
+覆盖 **FP8（含 DeepSeek/W8A8 blockwise）、bf16、fp16** 三条精度路径。
 基于 CUTLASS 的 CuTe 层手写，把 `CollectiveMma` 藏起来的那一层完整摊开：
-多级 `cp.async` 流水、smem swizzle、`ldmatrix`、经 smem 中转的 epilogue。
+多级 `cp.async` 流水、smem swizzle、`ldmatrix`、fp32 promotion、经 smem 中转的 epilogue。
+
+**定位**：L40S FP8 推理（decode 区间 + blockwise 量化）是本仓的真实优势区——
+NVIDIA 官方栈在 sm_89 上照顾最少的角落。何时用它、何时用 cuBLAS，见
+[docs/POSITIONING.md](docs/POSITIONING.md)。
 
 ```
 gemm_l40s/csrc/gemm_tn.cu        fp16 kernel + config（约 210 + 110 行）
@@ -37,11 +42,9 @@ y = matmul_fp8_blockwise(a8, b8, sa, sb)  # DeepSeek-V3 / W8A8 blockwise -> bf16
 blockwise 的 scale 骑在 rule-4 的 fp32 promotion 上（FADD→FMA，寄存器不变），
 开销 +26-29%，uniform scale 时与 per-tensor 路径逐位相同。
 
-> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是
-> **128 / 192 / 64**。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
-> `TORCH_CHECK`（见
-> [docs/BENCHMARK.md 数据 7](docs/BENCHMARK.md)）。补法见
-> [docs/ROADMAP.md P0-1](docs/ROADMAP.md)。
+> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是 M%128、**N%192 或 N%128（自动分发）**、K%64。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
+> `TORCH_CHECK`（blockwise 另需 K%128）。fp16 路径的补法见
+> [docs/ROADMAP.md P0-1](docs/ROADMAP.md)；越界行为特征见[附录 #10](docs/APPENDIX_PITFALLS.md)。
 
 ## L40S 实测
 
@@ -94,29 +97,30 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
 | 4096×3072×3072 | 335.3us | 365.1us | 0.92× |
 | 256×3072×3072 | 42.7us | 72.0us | 0.59× |
 
-**优势来源是 tile 尺寸，不是实现技巧**：`1.42× ≈ tile 1.28× × 累加位宽 1.07× × 其余 1.04×`。
+**优势来源是 tile 尺寸**：`1.42× ≈ tile 1.28× × 累加位宽 1.07× × 其余 1.04×`。
 `kTileN=192` 在 3072×1024 上给出 128 个 CTA，L40S 有 142 个 SM → **0.90 wave 零尾波**。
-换 shape 就需要换 tile，而当前只有一个，所以 12 个 shape 里有 4 个跑输 cuBLAS。
+按 shape 选 tile（[定律 1](docs/DESIGN_RULES.md)）即可推广这份收益。
+精度注意：fp16 累加 maxerr 约 2e-2（cuBLAS f32 累加 9.9e-4）。
 
-精度注意：fp16 累加的最大绝对误差约 2e-2，cuBLAS 的 fp32 累加是 9.9e-4。
+## 四条可手算的设计定律
 
-## 三条可手算的设计定律
-
-调 tile 之前先算这三个数，能省掉大部分试错。完整推导与实测验证见
+调 config 之前先算这几个数，能省掉大部分试错。完整推导与实测验证见
 [docs/DESIGN_RULES.md](docs/DESIGN_RULES.md)。
 
 ```
 1) waves      = ⌈M/kTileM⌉ × ⌈N/kTileN⌉ / (SM_COUNT × ctas_per_sm)
-   目标：落在整数正下方（0.90、1.90…）。waves=1.05 最差，尾波浪费 95%。
+   目标：落在整数正下方（0.90、1.90…）。
 
 2) acc/thread = kTileM × kTileN / kThreadNum
-   f32 累加下 > 128 必溢出到 local memory（255 寄存器上限）。
+   f32 累加下 > 128 必溢出（255 寄存器上限）；FP8 promotion 下按 2× 计。
    kThreadNum 是设计变量（warp 网格），不是常数。
 
-3) 两处 copy 的线程布局必须按参数推，不能写死：
+3) copy 的线程布局必须按参数推，不能写死：
    G2SCopyA ≡ (kThreadNum/(kTileK/8), kTileK/8)
    S2GCopyC ≡ (kMmaPM,               kMmaPN/8)
-   两者只在 kThreadNum=128 / kTileK=32 / kMmaPM=kMmaPN=32 时恰好都等于 (32,4)。
+
+4) sm_89 fp8 tensor core 的累加只有 ~2⁻¹³/步：
+   mma 写 scratch，定期 FADD 提升进 fp32 寄存器（每 64K 一次，+3.5%）。
 ```
 
 ## 文档
@@ -128,6 +132,8 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 改造路线，每项含代码与预期收益 |
 | [docs/BF16_TUNING.md](docs/BF16_TUNING.md) | bf16 方案：warp 数杠杆 + FP8 blockwise |
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | 完整实测数据与复现方法 |
+| [docs/POSITIONING.md](docs/POSITIONING.md) | 对比 NVIDIA 栈的优势区与不适用区 |
+| [docs/APPENDIX_PITFALLS.md](docs/APPENDIX_PITFALLS.md) | 附录：负结果与避坑速查（一行一条） |
 | [bench/README.md](bench/README.md) | 变体 benchmark 工具 |
 | [tests/README.md](tests/README.md) | 正确性 gates 与推导出来的精度预算 |
 
@@ -144,8 +150,7 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
 | P2 | ~~FP8 CuTe kernel + 128×128 blockwise scale~~ **均已落地** | 392 TFLOPS，cuBLAS bf16 的 2.4× |
 | P2 | Split-K / Stream-K | M=256 时 SM 空转 78%，可拿 1.5×+ |
 
-已实测确认**无效**的方向：L2 group-M rasterization（L40S 有 96MB L2，装得下整个 B）、
-`TORCH_CUDA_ARCH_LIST` 改 8.9（与 8.0 性能无差异）、提高占用率（不是瓶颈）。
+已实测排除的方向与踩坑速查（一行一条）：[docs/APPENDIX_PITFALLS.md](docs/APPENDIX_PITFALLS.md)。
 
 ## 环境
 

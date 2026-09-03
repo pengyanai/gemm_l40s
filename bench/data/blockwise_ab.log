@@ -1,0 +1,33 @@
+torch 2.11.0+cu129  triton 3.6.0
+shape                  cuBLAS bf16   vLLM triton   ours (CuTe)  ours/vLLM   vllm err   ours err
+[vllm-extracted] default config (no tuned json for N=3072,K=3072)
+128x3072x3072              29.4us        73.7us        56.4us      1.31x   3.21e-02   3.19e-02
+256x3072x3072              37.9us        74.0us        56.5us      1.31x   3.25e-02   3.18e-02
+512x3072x3072              57.2us        82.1us        56.9us      1.44x   3.24e-02   3.19e-02
+1024x3072x3072             119.0us       129.6us        67.0us      1.93x   3.30e-02   3.20e-02
+2048x3072x3072             204.8us       176.3us       131.8us      1.34x   3.31e-02   3.22e-02
+4096x3072x3072             322.0us       303.6us       263.6us      1.15x   3.27e-02   3.21e-02
+[vllm-extracted] default config (no tuned json for N=6144,K=3072)
+128x6144x3072              43.3us        74.6us        58.9us      1.27x   3.22e-02   3.19e-02
+256x6144x3072              57.6us        82.5us        58.2us      1.42x   3.23e-02   3.19e-02
+512x6144x3072             102.7us       129.2us        67.5us      1.92x   3.25e-02   3.19e-02
+1024x6144x3072             203.9us       175.2us       130.1us      1.35x   3.27e-02   3.20e-02
+2048x6144x3072             327.2us       304.7us       263.4us      1.16x   3.29e-02   3.21e-02
+4096x6144x3072             722.8us       569.4us       527.6us      1.08x   3.29e-02   3.22e-02
+[vllm-extracted] default config (no tuned json for N=3072,K=6144)
+128x3072x6144              42.3us        96.1us       107.0us      0.90x   6.02e-02   6.02e-02
+256x3072x6144              59.1us        98.1us       105.8us      0.93x   6.09e-02   6.09e-02
+512x3072x6144             102.9us       121.6us       106.7us      1.14x   6.11e-02   6.11e-02
+1024x3072x6144             187.3us       198.3us       123.4us      1.61x   6.35e-02   6.35e-02
+2048x3072x6144             409.9us       301.6us       253.6us      1.19x   6.33e-02   6.29e-02
+4096x3072x6144             714.8us       569.2us       506.7us      1.12x   6.41e-02   6.32e-02
+[vllm-extracted] default config (no tuned json for N=4096,K=4096)
+128x4096x4096              40.1us        88.3us       (N%192)          -   3.24e-02          -
+256x4096x4096              51.5us        86.2us       (N%192)          -   5.79e-02          -
+512x4096x4096              87.5us       110.7us       (N%192)          -   3.31e-02          -
+1024x4096x4096             147.8us       169.4us       (N%192)          -   3.31e-02          -
+2048x4096x4096             286.0us       281.0us       (N%192)          -   6.08e-02          -
+4096x4096x4096             601.3us       502.2us       (N%192)          -   5.50e-02          -
+
+[clocks]
+2040 MHz, 268.91 W, 45

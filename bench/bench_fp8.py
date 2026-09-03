@@ -46,7 +46,7 @@ def timeit(fn, iters=80, warmup=20):
 
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--shapes", default="1024x3072x3072,4096x3072x3072,4096x6144x6144,8192x12288x3072")
+ap.add_argument("--shapes", default="1024x3072x3072,4096x3072x3072,4096x6144x6144,8192x12288x3072,1024x4096x4096,4096x4096x4096")
 args = ap.parse_args()
 print(f"{'id':<4}{'config':<30}{'thr':>5}{'smem':>7}{'regs':>6}{'lmem':>7}{'ctas/SM':>9}{'accregs':>9}")
 for i, nm in enumerate(NAMES):

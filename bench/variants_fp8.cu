@@ -18,7 +18,8 @@
   X(10, "128x256 s3 16w atom",      fp8cfg::GemmConfig<128, 256, 64, 3, 4, 4, -1, cute::bfloat16_t, 1>) \
   X(11, "256x128 s3 16w atom",      fp8cfg::GemmConfig<256, 128, 64, 3, 4, 4, -1>)        \
   X(12, "128x256 s3  8w raw",       fp8cfg::GemmConfig<128, 256, 64, 3, 2, 4, 0>)         \
-  X(13, "256x128 s3  8w raw",       fp8cfg::GemmConfig<256, 128, 64, 3, 4, 2, 0>)
+  X(13, "256x128 s3  8w raw",       fp8cfg::GemmConfig<256, 128, 64, 3, 4, 2, 0>)         \
+  X(14, "128x128 s3  8w P2 (64K)",  fp8cfg::GemmConfig<128, 128, 64, 3, 2, 4, 2>)
 
 torch::Tensor forward_fp8_v(torch::Tensor a, torch::Tensor b, torch::Tensor sa, torch::Tensor sb,
                             int64_t v) {
