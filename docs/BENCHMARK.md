@@ -60,10 +60,8 @@
 | 8192×12288×3072 | 3433.5 | 3935.5 | 3035.6 | 3016.5 (v4) | 1.13× |
 | 2048×6144×6144 | 826.5 | 963.5 | 794.0 | 729.9 (v6) | 1.04× |
 
-**读法**：
-- 原版 tile 只在 M≈1024、K 中等的一条带上领先；`M=256` 掉到 0.59×，`M=4096/K=12288` 掉到 0.92-0.93×。
-- **最优变体随 shape 换了 5 次**（v0/v3/v4/v5/v6/v7），说明"一个 tile 打天下"是这份实现的主要短板。
-- cuBLAS 自己也在换 kernel：`128x128`(小 M) → `256x128`(中) → `cutlass_..._relu_256x128`(大)。
+**读法**：最优变体随 shape 换了 5 次（v0/v3/v4/v5/v6/v7），cuBLAS 自己也在换 kernel——
+**tile 分发是收益所在**（[ROADMAP P1-1](ROADMAP.md)，按 [定律 1](DESIGN_RULES.md) 选）。
 
 ### 为什么 1024×3072×3072 特别好看
 grid = ⌈3072/192⌉ × ⌈1024/128⌉ = 16 × 8 = **128 CTA**，而 L40S 有 **142 SM**，
@@ -73,18 +71,8 @@ README 选的这个 shape 是这份配置的**最佳点**，不是代表点。
 
 ## 数据 2：加速的因子分解 —— tile 是主导项
 
-朴素的 A/B（同 tile 128×192，只换 MMA 原子）看起来惊人：
-
-| shape | f16 累加 | f32 累加 | 比值 |
-|---|---|---|---|
-| 1024×3072×3072 | 89.8us | 209.6us | 2.33× |
-| 4096×3072×3072 | 365.1us | 813.9us | 2.23× |
-| 8192×12288×3072 | 3035.6us | 6278.8us | 2.07× |
-
-**但这个 2.2× 是假的。** `128×192` 的 f32 累加版本 `regs=255 + 溢出 256 B 到 local memory`
-（f32 累加器数量是 f16 的 2 倍，每线程 96 个直接顶爆寄存器文件）。测的是溢出惩罚，不是 MMA 速率。
-
-换一个**两边都不溢出**的 tile（128×128：f16acc regs=164，f32acc regs=228，均无 local）重测：
+累加位宽的干净 A/B——同 tile、两边都不溢出（128×128：f16acc regs=164，f32acc regs=228，
+均无 local；朴素 A/B 的 2.2× 假象见[附录 #2](APPENDIX_PITFALLS.md)）：
 
 | shape | 128×128 f16acc | 128×128 f32acc | 比值 |
 |---|---|---|---|
@@ -97,10 +85,9 @@ README 选的这个 shape 是这份配置的**最佳点**，不是代表点。
 | 8192×12288×3072 | 3473.9us | 3636.0us | 1.05× |
 | 256×3072×3072 | 52.2us | 52.3us | 1.00× |
 
-**累加位宽只值 1.00-1.18×（中位 1.06×）。** 理论上 Ada 的 fp16-累加 Tensor Core 是 fp32-累加的
-2×（333 → 667 TFLOPS），但这份 kernel 最好也只跑到 242 TFLOPS = f16acc 上限的 **36%**、
-f32acc 上限的 **73%**——**它根本不是 Tensor Core 受限的，是访存/流水受限的**，
-所以累加位宽这个杠杆基本没兑现。
+**累加位宽只值 1.00-1.18×（中位 1.06×）**：kernel 是访存/流水受限（最好 242 TF =
+f16acc 上限的 36%），累加位宽的 2× 理论杠杆兑现不了。**该投的是 tile 与数据类型（FP8），
+不是累加位宽。**
 
 ### 那 1.42× 从哪来？tile 选择
 
@@ -116,14 +103,9 @@ f32acc 上限的 **73%**——**它根本不是 Tensor Core 受限的，是访�
 | 512×3072×3072 | 73.1us | 54.8us | **0.75×** | 0.96× |
 | 256×3072×3072 | 72.0us | 52.2us | **0.73×** | 0.59× |
 
-**README 那个 shape 的 1.42× ≈ tile 1.28× × 累加 1.07× × 其余 1.04×。**
-主因是 `kTileN=192` 这个不常见的宽度在 3072×1024 上产生
-`⌈3072/192⌉ × ⌈1024/128⌉ = 16 × 8 = 128 CTA`，而 L40S 有 **142 SM**、该配置 1 CTA/SM
-→ **0.90 个 wave，一波干完零尾波**。同样的 tile 到 M=256 就只有 32 CTA（0.23 wave，78% SM 空转），
-直接掉到 0.73×。
-
-**一句话：这份 kernel 的优势是"一个恰好合身的 tile"，不是"一个更好的实现"。**
-换个 shape 需要换个 tile，而它只有一个。
+**1.42× ≈ tile 1.28× × 累加 1.07× × 其余 1.04×。** `kTileN=192` 在 3072×1024 上产生
+128 CTA / 142 SM = **0.90 wave 一波干完**。这就是[定律 1](DESIGN_RULES.md)：
+**合身的 tile 是最大杠杆，且可以按公式选出来。**
 
 ## 数据 3：bf16 —— 寄存器压力与 8-warp 解法
 
@@ -159,72 +141,21 @@ f32 累加器数量是 f16 的 2 倍，`acc/thread = kTileM×kTileN/kThreadNum` 
 1.37× 是 wave 对齐叠加的，属于数据 2 里 tile 那一项的功劳。
 方案与边界（何时不该加 warp）见 [BF16_TUNING.md](BF16_TUNING.md)。
 
-## 数据 3b：Triton 对照组
+## 数据 3b：Triton 对照组（要点）
 
-同一批 shape，Triton 3.6.0 + `triton.autotune`（9 个 config，BM/BN/BK ∈ {64,128,256}×{...}，
-`GROUP=8` group-M 重排）：
+Triton 3.6 autotune（9 config）全 shape 输给 cuBLAS 13-100%、普遍输给本仓 CuTe kernel，
+且表达不了 `BN=192`——而 192 正是 wave 对齐的来源。**L40S dense GEMM 上，CuTe 手写的
+自由度是真实收益。** 完整表与细节：`bench/data/triton_autotuned.log`、[附录 #6](APPENDIX_PITFALLS.md)。
 
-| shape | cuBLAS f32acc | Triton f32acc | Triton f16acc | 本仓 kernel | Triton 选中的 config |
-|---|---|---|---|---|---|
-| 1024×3072×3072 | 122.6us | 159.7us | 160.5us | **89.8us** | 128×128×32 s4 w4 |
-| 256×3072×3072 | 38.6us | 77.7us | 77.3us | 72.0us | 64×64×64 s4 w4 |
-| 4096×3072×3072 | 329.4us | 409.5us | 413.5us | 365.1us | 128×256×32 s3 w8 |
-| 4096×6144×6144 | 1570.1us | 1793.7us | 1827.0us | **1517.5us** | 128×256×32 s3 w8 |
-| 8192×12288×3072 | 3373.4us | 3810.9us | 3594.6us | **3035.6us** | 128×256×32 s3 w8 |
+## 数据 4-5：已排除的路径
 
-三个结论：
-1. **Triton 在所有 shape 上都输给 cuBLAS 13-100%**，也普遍输给这份 CuTe kernel。
-   "随手用 Triton 写一个就够了"在 L40S dense GEMM 上不成立。
-2. **Triton 的 `tl.dot(out_dtype=tl.float16)` 拿不到任何加速**（159.7 vs 160.5、409.5 vs 413.5），
-   虽然数值误差确实是 fp16 累加的量级（1.97e-2）。这与"数据 2"的结论互相印证：
-   **在这个访存受限区间，累加位宽不是杠杆。**
-3. **Triton 表达不了 `BN=192`**（`arange's range must be a power of 2`）——
-   而 192 恰恰是这份 kernel 全部优势的来源。这是 CuTe 相对 Triton 的一个真实自由度。
+L2 rasterization（#1）、CUTLASS 版本与 arch flag（#7）、提占用率（#11）均实测无收益，
+一行一条见 [附录](APPENDIX_PITFALLS.md)，原始数据在 `bench/data/`。
 
-## 数据 4-5：已排除的路径（点到为止）
-
-三项都做了完整实测，均为负结果，记录下来避免重复投入。原始数据在 `bench/data/`。
-
-### L2 group-M rasterization（swizzle）—— 无收益
-
-把 2D grid 换成 1D grid + group-M 重排（`kGroupM ∈ {4,8,16}`），让 CTA 沿 M 成条带推进以复用 B tile：
-
-| shape | 原版 2D grid | +SWZ8 | +SWZ4 | +SWZ16 |
-|---|---|---|---|---|
-| 1024×3072×3072 | 83.9us | 83.7us | — | — |
-| 4096×3072×3072 | 319.3us | 334.6us | — | — |
-| 8192×12288×3072（128×256 tile） | 3016.5us | 3270.4us | 3130.1us | 3269.1us |
-
-大 shape 反而慢 4-8%。两个原因：原版的 2D grid（`grid.x = N tiles`）本就是 x 维最快变化，
-**A tile 已经在 L2 复用**；而 **L40S 有 96 MB L2**，本次最大的 B 矩阵
-（12288×3072×2 B = 75 MB）都装得下，rasterization 想解决的容量冲突不存在。
-这是 A100(40 MB) / H100 的经验，搬不过来。
-
-### CUTLASS 版本与编译目标 —— 性能无差异
-
-| 对照 | 1024×3072×3072 | 4096×3072×3072 | 寄存器 |
-|---|---|---|---|
-| CUTLASS 3.5.0 / sm_89 | 83.9us | 319.3us | 216 |
-| CUTLASS 4.2.0.0 / sm_89 | 83.9us | 319.2us | 216 |
-| CUTLASS **4.7.1** / sm_89 | 84.0us（bench3 v13） | 351.1us | 216 |
-| CUTLASS 3.5.0 / **sm_80**（仓库旧配置） | 84.3us | 319.3us | 216 |
-
-- 3.5.0 → 4.2.0.0 → 4.7.1 **零改动编译通过、性能一致**。CuTe 的 `tile_to_shape` /
-  `make_tiled_mma` / `Copy_Atom` / `SM80_CP_ASYNC_CACHEGLOBAL` / `SM75_U32x4_LDSM_N`
-  对这份代码是稳定 API。
-- `TORCH_CUDA_ARCH_LIST='8.0'`（只生成 `compute_80/sm_80`）与 sm_89 编译**性能无差异**。
-  L40S 靠同主版本 cubin 兼容跑起来；这是可移植性问题（换 Hopper 就跑不了），不是性能问题。
-
-**升级的价值在新增组件**（见[数据 6](#数据-6fp8--l40s-上真正没吃到的那一半算力)）：
-`cute/arch/mma_sm89.hpp`（8 个 FP8 原子，3.5.0 里无此文件）、
-`cute/atom/mma_traits_sm89.hpp`、`GemmBlockwise` 的 Sm89 FP8+bf16 输出配置、
-`SM80_CP_ASYNC_CACHEGLOBAL_ZFILL`（predication 用）。
-
-### 占用率 —— 不是瓶颈
-
-bf16 128×128 从 4 warp 改 8 warp，寄存器 228→128，拿到 2 CTA/SM，
-但全部 shape 上慢 8-12%（1024 上 109.1 → 117.7us）。
-这个 kernel 是访存/流水受限，提高占用率没有用。
+正向结论只有一条：**升级 CUTLASS 的价值在新增组件**——`cute/arch/mma_sm89.hpp`
+（8 个 FP8 原子，3.5.0 无此文件）、`mma_traits_sm89.hpp`、`GemmBlockwise` 的
+Sm89 FP8+bf16 输出配置、`SM80_CP_ASYNC_CACHEGLOBAL_ZFILL`（predication 用）。
+CuTe 这几个 API 从 3.5.0 到 4.7.1 对本仓代码零改动稳定。
 
 ## 数据 6：FP8 —— L40S 上真正没吃到的那一半算力
 
@@ -279,23 +210,60 @@ L40S 的 FP8 Tensor Core 能上到 **365 TFLOPS**，比这份 kernel 的最好�
 | P4 | 7.92e-3 | **0.00e+00（逐位相同）** |
 | per-atom | 7.85e-3 | 1.56e-2 |
 
-raw 的误差恰好是 2 倍 = 一整个 bf16 ulp；最差元素 ref=2.250206 → raw 给 2.2344（`_scaled_mm` 2.2500）。
-P4 与 `_scaled_mm` 逐位相同说明 CUTLASS 的 sm89 kernel 也是每 128 K 提升一次。
+P4 与 `_scaled_mm` 逐位相同 ⇒ CUTLASS 的 sm89 kernel 也是每 128 K 提升一次。
+**读法：promotion 的成本全在寄存器，P2（64K 间隔）是 255 上限内的最优点**——
+不溢出、中小 shape 仅 +2-4%（最大 shape +13%）。其余策略的失败特征见[附录 #3/#5](APPENDIX_PITFALLS.md)。
 
-读法：**promotion 的成本全在寄存器**。P2 不溢出在中小 shape 只慢 2-4%（最大的 8192×12288 上 13%）；P4 溢出 40 B 慢 18%；
-per-atom 省寄存器但 8 ALU op/mma 更贵；16 warp 被 `launch_bounds` 压到 128 regs 全溢出。
+## 数据 6c：vs vLLM Triton blockwise kernel（生态实际在跑的路径）
 
-## 数据 7：形状契约的边界（实测触发）
+同输入同语义（1×128 activation 组 / 128×128 weight 块）直接 A/B，`bench/data/blockwise_ab.log`。
+vLLM 0.27.1 的 Triton kernel 逐字节抽取独立运行（保留其 tuned-config 查表；L40S tuned 表仅
+4 个 (N,K)，本次所有 shape 均走其默认 config = 生产行为）。
 
-kernel 无 predication，当前契约是 **M/N/K 分别被 128/192/32 整除**。越界行为：
+| M×N×K | cuBLAS bf16 | vLLM Triton | **本 kernel** | 本/vLLM |
+|---|---|---|---|---|
+| 128×3072×3072 | 29.4us | 73.7us | 56.4us | 1.31× |
+| 512×3072×3072 | 57.2us | 82.1us | 56.9us | 1.44× |
+| **1024×3072×3072** | 119.0us | 129.6us | **67.0us** | **1.93×** |
+| 2048×3072×3072 | 204.8us | 176.3us | 131.8us | 1.34× |
+| 4096×3072×3072 | 322.0us | 303.6us | 263.6us | 1.15× |
+| 512×6144×3072 | 102.7us | 129.2us | 67.5us | 1.92× |
+| 1024×3072×6144 | 187.3us | 198.3us | 123.4us | 1.61× |
+| 128×3072×6144 | 42.3us | 96.1us | 107.0us | 0.90× |
+| 256×3072×6144 | 59.1us | 98.1us | 105.8us | 0.93× |
 
-```
-M=1000 N=3072 K=3072  → 跑通，maxerr 正常，但向输出张量尾部越界写 ~147 KB（UB）
-M=1024 N=3000 K=3072  → 跑通、无报错，3,072,000 个元素中 73,620 个错
-M=1024 N=3072 K=3050  → CUDA error: misaligned address
-```
+- **18 组赢 16 组（1.08-1.93×）**，正确性同级（对分块 fp32 参考的 maxerr 几乎逐点相同）。
+- 输的 2 组 = 小 M + 大 K：按定律 1，128×192 tile 在 M≤256 只有 16-24 CTA / 142 SM；
+  vLLM BLOCK_M=64 占用更满。对策见 [POSITIONING](POSITIONING.md)（小 M tile / Split-K）。
+- M≤256 时 cuBLAS bf16 仍最快；M<128 本 kernel 不支持（契约 M%128）。
 
-补法（先加断言，再换真 predication）见 [ROADMAP.md P0-1](ROADMAP.md#p0-1-形状契约)。
+## 数据 6d：N%128 分发解锁 4096 系（`bench/data/fp8_n128_bench.log`）
+
+`N%192` 曾让 4096/8192 系 hidden size 完全不可用。新增 `Fp8Config128`
+（128×128×64 s3 8w P2，**206 regs 无溢出**，acc regs 64×2=128 恰好卡在定律 2 线内）
+与 `N%192 → N%128` 自动分发后：
+
+| M（N=K=4096） | cuBLAS bf16 | `_scaled_mm` | v14 (128×128 P2) | 出货路径 | 出货/`_scaled_mm` |
+|---|---|---|---|---|---|
+| 128 | 37.5us | 35.0us | 35.7us | 38.9us | 0.90× |
+| 256 | 52.2us | 42.1us | 36.2us | 39.6us | **1.06×** |
+| 1024 | 146.0us | 113.0us | 95.4us | 100.2us | **1.13×** |
+| 4096 | 589.1us | 389.6us | 374.2us | 377.2us | 1.03× |
+
+- 出货路径比裸变体慢 4-9%，是 Python 分发与 launch 开销，非 kernel 差异。
+- M=128 落后同样是占用不足（定律 1）：N=4096 时 128×128 只有 32×1=32 CTA / 142 SM。
+- blockwise 在 N=4096 的开销升到 **+32-40%**（N=3072 是 +26-29%）：4096 跨 32 个 scale 块，
+  每次 promotion 的 scale load 更分散。
+
+> **口径提醒**：本轮绝对延迟整体比早前几轮慢约 15%（回归点 1024×3072×3072 的 `_scaled_mm`
+> 96.6us vs 早前 79.6us，疑为频率/热状态差异），但**同轮内比值稳定**
+> （该点出货/`_scaled_mm` = 1.66× vs 早前 1.62×）。跨轮只比比值，不比绝对值。
+
+## 数据 7：形状契约
+
+fp16 路径契约 **M/N/K % 128/192/32**（无 predication）；FP8 路径 **128/192/64**（有
+`TORCH_CHECK`），blockwise 另需 K%128。越界行为特征见[附录 #10](APPENDIX_PITFALLS.md)，
+补法见 [ROADMAP P0-1](ROADMAP.md#p0-1-形状契约)。
 
 ## 复现
 

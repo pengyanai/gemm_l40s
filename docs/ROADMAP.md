@@ -42,13 +42,8 @@ torch::Tensor forward(torch::Tensor a, torch::Tensor b) {
 }
 ```
 
-实测不加这条会发生什么（`bench/data/shape_guard_probe.log`）：
-
-```
-M=1000  N=3072  K=3072  →  跑通，向输出张量尾部越界写 ~147 KB（UB）
-M=1024  N=3000  K=3072  →  跑通、无报错，3,072,000 个元素中 73,620 个是错的
-M=1024  N=3072  K=3050  →  CUDA error: misaligned address，并污染后续 context
-```
+不加断言的三种越界死法（实测）见[附录 #10](APPENDIX_PITFALLS.md)，
+原始数据 `bench/data/shape_guard_probe.log`。
 
 ### 第二步：换成真 predication（要支持任意 shape 时）
 
@@ -155,7 +150,7 @@ cfg::GemmConfig<cute::bfloat16_t, 128, 192, 32, 3, BF32, /*kWarpM=*/2, /*kWarpN=
 确定的收益是**消除溢出**（全 shape 0.40-0.58× → 0.94-1.05×）；1.37× 那个数是
 wave 对齐叠加上来的，属于 P1-1 的功劳。
 
-**注意**：warp 数是 tile 表的一个维度，不是全局默认——不溢出的场景下加 warp 反而慢 6-9%。
+**使用边界**：warp 数是 tile 表的一个维度，只在会溢出时加（[附录 #11](APPENDIX_PITFALLS.md)），
 详见 [BF16_TUNING.md](BF16_TUNING.md)。
 
 ---
@@ -200,9 +195,9 @@ y = matmul_fp8(a8, b8, scale_a=sa, scale_b=sb)     # sa: float 或 (M,)；sb: fl
 activation 按 **1×128** 组（`scale_a: (M, K/128)`）、weight 按 **128×128** 块
 （`scale_b: (N/128, K/128)`）。配套 `quant_fp8_activation` / `quant_fp8_weight` 两个量化助手。
 
-上次记录的"需 P4 间隔 → 寄存器溢出"死结其实不存在——**分配律解开了它**：
-`(p1 + p2)·s = p1·s + p2·s`，只要一个 128-K scale 块内的每次 promotion 用同一个 scale，
-promotion 间隔与 scale 块大小无关。于是 blockwise 就是把 P2 promotion 的 FADD 换成 FMA：
+关键洞察是**分配律让 promotion 间隔与 scale 块大小解耦**：
+`(p1 + p2)·s = p1·s + p2·s`——一个 128-K scale 块内的每次 promotion 用同一个 scale 即可。
+于是 blockwise 就是把 P2 promotion 的 FADD 换成 FMA，寄存器占用不变：
 
 ```cpp
 const int kb = (itile * kTileK) / 128;               // 本 k-tile 所属的 scale 块
@@ -217,11 +212,12 @@ kTileN=192 横跨 1.5 个 weight 块，`n → n/128` 在 CTA tile 内不是仿�
 `make_identity_tensor` + `partition_C` 拿每个累加器元素的全局坐标（纯下标算术，零寄存器），
 两次 scale load 落在每 warp 少数几条 L1 line 上。
 
-实测开销：**+26-29% vs per-tensor 路径**（1024×3072×3072：68.2us vs 52.6us；
-4096×3072×3072：260.1us vs 206.2us；`bench/data/fp8_blockwise_bench.log`）——每次 promotion 每线程 96×(2 LDG + FMUL) 的代价。
-仍快于 `torch._scaled_mm`（4096 上 265.6 vs 228.0 的 blockwise 语义它还不支持——
-`_scaled_mm` 的 228.0us 是 per-tensor 的）。可优化方向：按 (m 行, n 块) 去重后缓存进寄存器
-（每线程 8 行 + ≤3 个 n 块 → 每次 promotion 只需 ~11 次 LDG 而非 192 次）。
+实测开销 **+26-29% vs per-tensor**（1024：68.2 vs 52.6us；4096：260.1 vs 206.2us；
+`bench/data/fp8_blockwise_bench.log`），来源是每次 promotion 每线程 96×(2 LDG + FMUL)。
+`_scaled_mm` 不支持 blockwise 语义，本路径没有官方对位（生态对位是 vLLM 的 Triton
+kernel，A/B 进行中，见 [POSITIONING.md](POSITIONING.md)）。
+下一步优化：scale 按 (m 行, n 块) 去重缓存进寄存器（每线程 8 行 + ≤3 n 块 →
+每次 promotion ~11 次 LDG 而非 192 次）。
 
 ## P2-2 Split-K / Stream-K
 
@@ -249,23 +245,13 @@ auto tCgBias = thr_mma.partition_C(gBias);
 for (int i = 0; i < size(tCrD); i++) tCrD(i) = tCrD(i) + tCgBias(i);
 ```
 
-每线程 192 次**非合并 GMEM 标量读**（虽然会命中 L1/L2）。实测代价 1.4%
-（88.6us vs 87.4us @1024×3072×3072）——不大，但顺手可以修。
-
-改法：每个 CTA 先把 `kTileN` 个 bias 合并搬进 SMEM，再从 SMEM 读。
-**config 里的 `Biasshm` 显然就是为此预留的**：
+当前每线程 192 次标量读（命中 L1/L2），代价 1.4%（88.6 vs 87.4us @1024）。
+改法：每 CTA 先把 `kTileN` 个 bias 合并进 SMEM 再读——`Biasshm` 就是为此预留的，
+但启用前必须先把 `kShmSize` 补上 bias 区（当前指向分配界外，见[附录 #17](APPENDIX_PITFALLS.md)）：
 
 ```cpp
-T *Biasshm = Bshm + cute::cosize(SmemLayoutB{});   // 已声明，但从未使用
-```
-
-⚠ 启用前必须先把 `kShmSize` 算对——当前是 `max(shm_size_AB, shm_size_C)`，
-**不含 bias 区**，直接用 `Biasshm` 会写到分配范围外。要么删掉这个指针，要么补上：
-
-```cpp
-static constexpr int shm_size_bias = kTileN;
 static constexpr int kShmSize =
-    cute::max(shm_size_AB + shm_size_bias, shm_size_C) * sizeof(T);
+    cute::max(shm_size_AB + kTileN, shm_size_C) * sizeof(T);
 ```
 
 ---

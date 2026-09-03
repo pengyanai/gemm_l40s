@@ -69,17 +69,11 @@ using SmemLayoutAtom = decltype(composition(
 `B=3` → 8 路重排，`S=3` → 跨 8 行做 XOR。效果是 `ldmatrix` 的 32 个线程访问 32 个不同 bank，
 **无 bank conflict，且不需要 padding**（padding 会破坏 `cp.async` 的 16B 对齐）。
 
-### 1.2b 两处 `make_layout(make_shape(Int<32>{}, Int<4>{}))` 是巧合，不是通用写法 ⚠
+### 1.2b 线程布局：按参数推，不抄字面量
 
-`G2SCopyA`（L268-272）和 `S2GCopyC`（L299-303）的线程布局都写成 `(32,4) stride (4,1)`。
-它们看起来一样，实际含义完全不同：
-- G2S 的 `(32,4)`：4 = `kTileK/8`（每线程搬 16 B），32 = `kThreadNum/4`；
-- S2G 的 `(32,4)`：32 = `kMmaPM`，4 = `kMmaPN/8`。
-
-在 `kThreadNum=128 / kTileK=32 / kMmaPM=kMmaPN=32` 这一组特定取值下两者恰好相等。
-**任何改动 warp 数、`kTileK` 或值级重复的人，如果没同步改这两处，会得到静默错误的结果**
-（本次评估实测：`maxerr` 从 7.81e-3 变成 4.06，无任何报错）。正确的通用形式见
-[DESIGN_RULES.md 定律 3](DESIGN_RULES.md)。
+`G2SCopyA` 与 `S2GCopyC` 的 `(32,4)` 字面量语义不同（前者 `(kThreadNum/(kTileK/8), kTileK/8)`，
+后者 `(kMmaPM, kMmaPN/8)`），只在默认取值下巧合相等。通用公式与 `static_assert` 守卫见
+[定律 3](DESIGN_RULES.md)；抄字面量的静默算错特征见[附录 #9](APPENDIX_PITFALLS.md)。
 
 ### 1.3 Epilogue 走 SMEM 中转（L170-209）
 
@@ -115,10 +109,9 @@ Tensor Bias = make_tensor(gmem_ptr(bias), make_shape(m,n), make_stride(0, _1{}))
 auto tCgBias = thr_mma.partition_C(gBias);
 for (i = 0; i < size(tCrD); i++) tCrD(i) = tCrD(i) + tCgBias(i);                   // L175-179
 ```
-用 **stride-0 张量做广播**是 CuTe 里很漂亮的写法，`partition_C` 直接给出与累加器同分布的 bias 视图，
-不需要手算索引。代价是这 96 次读全是**非合并的 GMEM 标量读**（虽然会命中 L2/L1）。
-实测 bias 版本比无 bias 版本慢 1.4%（88.6us vs 87.4us @1024×3072×3072），代价可接受但不是最优；
-更优做法是每个 CTA 先把 `kTileN` 个 bias 合并加载进 SMEM（`Biasshm` 显然是为此预留的，但**从未实现**）。
+用 **stride-0 张量做广播**是 CuTe 里很漂亮的写法：`partition_C` 直接给出与累加器同分布的
+bias 视图，不用手算索引——FP8 kernel 的 per-row/per-col scale 用的是同一招。
+实测代价 1.4%；SMEM 化的更优改法见 [ROADMAP P3-1](ROADMAP.md)。
 
 ## 4. 与 CUTLASS "正规"写法的关系 —— 什么时候用哪个
 
@@ -217,5 +210,4 @@ DeepSeek-V3 的量化方案要求每个 128-K 块有自己的 scale：
   `test_blockwise_agrees_with_per_tensor_when_scales_are_uniform` 把 FMA 路钉在 FADD 路上）。
 - 开销：**+26-29% vs per-tensor**（每 promotion 每线程 96×2 次 L1 scale load + FMUL）。
   去重缓存（8 行 + ≤3 n 块 / 线程）可把 load 数降 ~17×，留作后续优化。
-- 另一个教训进了 `ops.py`：Python 侧每次调用 `torch.ones(1)` 造默认 scale = 两次额外
-  kernel launch ≈ 18us——比 M=1024 的 GEMM 本身还贵三分之一。默认/浮点 scale 按 device 缓存。
+  Python 侧包装开销的教训见[附录 #13](APPENDIX_PITFALLS.md)。
