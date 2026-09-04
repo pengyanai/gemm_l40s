@@ -1,0 +1,32 @@
+torch 2.11.0+cu129  SMs=142  HBM=864 GB/s
+[gpu] NVIDIA L40S
+
+=== N=3072 K=3072 ===
+    M   CTA   wave |  fp8 floor bf16 floor |  cuBLASbf16   GB/s |  _scaled_mm   GB/s |   vLLM tri   GB/s |   ours PT   GB/s |   ours BW   GB/s
+[vllm-extracted] default config (no tuned json for N=3072,K=3072)
+    1    16   0.11 |      10.9u      21.9u |       36.2u    521 |       28.9u    327 |       78.3u    121 |       24.6u    383 |       22.2u    425
+    7    16   0.11 |      11.0u      21.9u |       26.7u    710 |       28.5u    333 |       70.3u    135 |       23.6u    402 |       22.0u    432
+   16    16   0.11 |      11.1u      22.1u |       26.9u    709 |       28.0u    342 |       69.5u    138 |       23.8u    403 |       22.1u    434
+   32    16   0.11 |      11.3u      22.3u |       28.9u    667 |       28.4u    342 |       70.1u    139 |       23.9u    408 |       22.4u    435
+   64    16   0.11 |      11.6u      22.8u |       34.1u    577 |       28.8u    349 |       69.6u    144 |       23.9u    419 |       22.8u    440
+  128    16   0.11 |      12.3u      23.7u |       29.9u    684 |       29.6u    359 |       70.0u    152 |       24.1u    440 |       23.9u    444
+  256    32   0.23 |      13.7u      25.5u |       38.3u    576 |       33.5u    352 |       71.7u    165 |       28.8u    410 |       30.4u    388
+  512    64   0.45 |      16.4u      29.1u |       61.7u    408 |       45.6u    311 |       80.2u    176 |       39.5u    358 |       43.6u    324
+
+=== N=4096 K=4096 ===
+    M   CTA   wave |  fp8 floor bf16 floor |  cuBLASbf16   GB/s |  _scaled_mm   GB/s |   vLLM tri   GB/s |   ours PT   GB/s |   ours BW   GB/s
+[vllm-extracted] default config (no tuned json for N=4096,K=4096)
+    1    32   0.23 |      19.4u      38.9u |       59.1u    568 |       28.4u    592 |       89.6u    187 |       23.8u    706 |       26.0u    645
+    7    32   0.23 |      19.5u      39.0u |       30.5u   1105 |       28.4u    595 |       79.0u    213 |       23.7u    710 |       26.2u    644
+   16    32   0.23 |      19.6u      39.1u |       31.1u   1087 |       28.6u    593 |       79.5u    214 |       23.9u    709 |       26.5u    641
+   32    32   0.23 |      19.9u      39.4u |       34.0u   1003 |       28.6u    600 |       79.2u    217 |       24.0u    714 |       26.8u    642
+   64    32   0.23 |      20.3u      40.0u |       42.0u    824 |       30.6u    574 |       79.0u    222 |       23.9u    736 |       27.6u    635
+  128    32   0.23 |      21.2u      41.3u |       36.7u    971 |       34.0u    539 |       79.2u    232 |       27.7u    661 |       29.4u    623
+  256    64   0.45 |      23.1u      43.7u |       52.0u    726 |       41.6u    479 |       83.3u    239 |       37.2u    536 |       42.2u    472
+  512   128   0.90 |      26.7u      48.5u |       85.8u    489 |       67.3u    343 |      111.3u    207 |       54.8u    421 |       71.2u    324
+
+[accuracy spot-check at M=128]
+  per-tensor and blockwise use different references; errors are not comparable across those two groups.
+
+[clocks]
+2460 MHz, 168.77 W, 50

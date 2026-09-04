@@ -42,7 +42,7 @@ y = matmul_fp8_blockwise(a8, b8, sa, sb)  # DeepSeek-V3 / W8A8 blockwise -> bf16
 blockwise 的 scale 骑在 rule-4 的 fp32 promotion 上（FADD→FMA，寄存器不变），
 开销 +26-29%，uniform scale 时与 per-tensor 路径逐位相同。
 
-> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是 M%128、**N%192 或 N%128（自动分发）**、K%64。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
+> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是 **M 任意**、**N%64**（192/128 为快路径，6 档 tile 自动分发）、K%64。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
 > `TORCH_CHECK`（blockwise 另需 K%128）。fp16 路径的补法见
 > [docs/ROADMAP.md P0-1](docs/ROADMAP.md)；越界行为特征见[附录 #10](docs/APPENDIX_PITFALLS.md)。
 

@@ -27,3 +27,6 @@
 | 小 M + 大 K 时大 tile 反输 Triton | 128×192 在 M≤256 只铺 16-24 CTA/142 SM，占用不足压过单 CTA 效率 | M≤256 需小 M tile（BLOCK_M=64 级）或 Split-K | `blockwise_ab.log`（128/256×3072×6144: 0.90/0.93×） |
 | 跨轮 bench 绝对值漂移 ~15% | GPU 频率/热状态差异，非代码回归 | 每轮带同一回归 shape，跨轮只比比值不比绝对值 | `fp8_n128_bench.log` vs `fp8_sweep.log` 同点 1.66× vs 1.62× |
 | blockwise 开销随 N 增大 | N=4096 跨 32 个 scale 块（3072 只 24），promotion 的 scale load 更分散 | 预期 +26%(N=3072)~+40%(N=4096)；去重缓存可降 | `fp8_n128_bench.log` |
+| 把 HBM roofline 当小 M 的目标 | B 常驻 96MB L2（fp8 9.4-16.8MB），cuBLAS 实测 1110 GB/s 已超 864 HBM 规格 | 小 M 的约束是内存级并行度不是 HBM；判据用 wave 数不用 roofline | `smallm_baseline.log` |
+| 用单点结论推广跨 K 的强弱 | vLLM Triton 在 M≤256 赢我们只在 K=6144 成立，K=3072/4096 下它全区间垫底 | 对手强弱要按 (M,N,K) 三维看，别只按 M | `blockwise_ab.log` vs `smallm_baseline.log` |
+| compute-sanitizer 在本容器不可用 | pip 装的 12.9.79 与驱动 535.230.02（CUDA 12.2 代）不兼容，对平凡 CUDA 程序也报 "terminated before first instrumented API call" | 别当它是 kernel 的问题；写侧越界改用 out= 参数的确定性 canary（见 ROADMAP） | 平凡程序复现 |

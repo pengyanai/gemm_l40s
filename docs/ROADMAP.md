@@ -13,7 +13,7 @@
 | [P1-2](#p1-2-bf16-走-8-warp) | **bf16 走 8 warp** | **bf16** | **0.40-0.58× → 0.94-1.37×** cuBLAS | P0-2 |
 | [P2-1](#p2-1-fp8-blockwise) | **FP8 CuTe kernel（bf16 输出）** — **已落地**，`gemm_fp8_tn.cuh` | **fp8** | **336-392 TFLOPS，`_scaled_mm` 的 1.02-1.62×，cuBLAS bf16 的 1.56-2.40×** | 独立 |
 | [P1-1](#p1-1-tile-分发表) | Tile 分发表 | 全部 | 小 shape **+74%**，大 shape +8~14% | P0-2 |
-| [P2-2](#p2-2-split-k--stream-k) | Split-K / Stream-K | 全部 | M=256 上 1.5×+ | 可替代 P1-1 |
+| [P2-2](#p2-2-split-k--stream-k) | Split-K / Stream-K | 全部 | 小 M 已由 predication + tile 分发解决（1.13-1.23× 领先）；Stream-K 仍可简化 tile 表 | 可选 |
 | [P3-1](#p3-1-bias-epilogue-向量化) | bias epilogue 向量化 | fp16 | ~1.4% | — |
 
 P0-2 之所以是 bf16 和 FP8 的共同前置：两者都必须改 warp 网格
@@ -235,6 +235,19 @@ kernel，A/B 进行中，见 [POSITIONING.md](POSITIONING.md)）。
 如果要长期维护，直接上 Stream-K 比手写 Split-K 划算。
 
 ---
+
+## P3-0 out= 参数（确定性 canary + serving 缓冲复用）
+
+现在 `forward_fp8` / `forward_fp8_blockwise` 内部 `torch::empty` 分配输出，带来两个问题：
+
+1. **写侧越界无法确定性验证**。`tests/test_fp8.py::test_partial_m_tile_writes_nothing_past_row_m`
+   依赖缓存分配器把输出与探针排在同一块里，排不到就 skip（不会假通过，但也不是门）。
+   本容器的 compute-sanitizer 不可用（见[附录](APPENDIX_PITFALLS.md)），所以目前 M predication
+   的写侧正确性依据是：该 canary 在验证轮通过、以及 M=7/33 的逐位 one-hot 门（覆盖读侧）。
+2. **serving 每次调用都分配**。decode 循环里输出形状固定，复用缓冲可省掉分配与潜在同步。
+
+改法：给两个入口加可选 `out` 张量（校验 dtype/shape/contiguous 后直接写入）。
+canary 测试随即变成确定性的——分配大缓冲、取视图作 out、尾部填哨兵、跑完检查尾部。
 
 ## P3-1 bias epilogue 向量化
 

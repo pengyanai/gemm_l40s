@@ -57,7 +57,9 @@ def matmul_fp8(a, b, scale_a=None, scale_b=None):
 
     fp32 accumulate. scale_* may be a python float (per-tensor), a 1-element tensor, or a
     float32 tensor of length M / N (per-row / per-column).
-    Contract: M%128, K%64, and N a multiple of 192 (fast tile) or 128 (dispatched automatically).
+    Contract: M is arbitrary (predicated), K%64, and N a multiple of 64 -- 192 and 128 are the
+    fast tiles. The tile is picked per call by wave occupancy so small decode batches still fill
+    the GPU (gemm_fp8_tn.cu).
     """
     dev = a.device
     sa = _as_scale(scale_a, dev)
@@ -89,7 +91,8 @@ def matmul_fp8_blockwise(a, b, scale_a, scale_b):
 
     a: (M,K) e4m3, scale_a: (M, K/128) fp32     -- per-token, per-128-K-group
     b: (N,K) e4m3, scale_b: (N/128, K/128) fp32 -- 128x128 weight blocks
-    Contract: M%128, K%128, and N a multiple of 192 or 128 (dispatched automatically).
+    Contract: M is arbitrary (predicated), K%128 (128-wide scale groups), and N a multiple
+    of 64. scale_a must still have one row per real m.
     Scales are applied in fp32 during accumulator promotion.
     """
     return gemm_l40s.forward_fp8_blockwise(a, b, scale_a.contiguous(), scale_b.contiguous())

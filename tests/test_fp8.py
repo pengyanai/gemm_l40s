@@ -349,8 +349,8 @@ def test_cute_fp8_rejects_bad_inputs(torch_cuda, matmul_fp8):
     b8, _ = _q(torch, (384, 128))
     with pytest.raises(RuntimeError):                       # K % 64 != 0
         matmul_fp8(_q(torch, (256, 96))[0], _q(torch, (384, 96))[0])
-    with pytest.raises(RuntimeError):                       # N % 192 and N % 128 both != 0
-        matmul_fp8(a8, _q(torch, (320, 128))[0])
+    with pytest.raises(RuntimeError):                       # N not a multiple of 64
+        matmul_fp8(a8, _q(torch, (200, 128))[0])
     with pytest.raises(RuntimeError):                       # wrong dtype
         matmul_fp8(a8.float(), b8)
     with pytest.raises(RuntimeError):                       # bad scale length
@@ -696,17 +696,171 @@ def test_dispatch_prefers_192(torch_cuda, matmul_fp8, fp8_variants):
 
 @pytest.mark.gpu
 def test_still_rejects_odd_n(torch_cuda, matmul_fp8, fp8_blockwise):
-    """N divisible by neither 192 nor 128 must fail loudly, naming both options.
+    """N not a multiple of 64 must fail loudly and name the contract.
 
-    (4160 % 192 = 128, 4160 % 128 = 64. Note 4032 would NOT do: 4032 = 21 * 192.)
+    The small-M tiles widened the N contract from "192 or 128" to "a multiple of 64", so the
+    old witnesses stopped being invalid: 4160 = 65 * 64 and 320 = 5 * 64 are now both supported.
+    1000 % 64 = 40 and 200 % 64 = 8 still are not.
     """
     torch = torch_cuda
     a8, _ = _q(torch, (128, 256))
-    for bad_n in (4160, 1000):
+    for bad_n in (1000, 200):
         b8 = torch.zeros((bad_n, 256), device="cuda", dtype=torch.float8_e4m3fn)
-        with pytest.raises(RuntimeError, match="192.*128"):
+        with pytest.raises(RuntimeError, match="64"):
             matmul_fp8(a8, b8)
-        with pytest.raises(RuntimeError, match="192.*128"):
+        with pytest.raises(RuntimeError, match="64"):
             fp8_blockwise.matmul_fp8_blockwise(
                 a8, b8, torch.ones((128, 2), device="cuda"),
                 torch.ones(((bad_n + 127) // 128, 2), device="cuda"))
+
+
+# --------------------------------------------------------------------------------------
+# Arbitrary M (decode): predication + the small-M tile ladder
+# --------------------------------------------------------------------------------------
+#
+# Serving decodes with M = whatever is in the batch (1, 7, 33...). Before predication the
+# contract was M%128, which made those shapes unrepresentable rather than slow. The A-operand
+# G2S copy now zero-fills rows the CTA does not own and the epilogue skips their stores, so M
+# is free; N (%64) and K (%64, or %128 blockwise) keep their contracts.
+
+ODD_M = [1, 7, 33, 100, 127, 129, 255]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M", ODD_M)
+def test_arbitrary_m_matches_quantised_reference(torch_cuda, matmul_fp8, M):
+    """Any M must be as correct as a tile-aligned one, against the same derived budget."""
+    torch = torch_cuda
+    torch.manual_seed(0)
+    N, K = 3072, 3072
+    a8, a_deq = _q(torch, (M, K))
+    b8, b_deq = _q(torch, (N, K))
+    out = matmul_fp8(a8, b8)
+    torch.cuda.synchronize()
+    assert out.shape == (M, N) and out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all(), f"M={M} produced NaN/Inf"
+    ref = a_deq @ b_deq.T
+    maxerr = (out.float() - ref).abs().max().item()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           a_deq.pow(2).mean().sqrt().item(), b_deq.pow(2).mean().sqrt().item())
+    assert maxerr < tol, f"M={M}: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M", [7, 33, 129])
+def test_arbitrary_m_one_hot_is_exact(torch_cuda, matmul_fp8, M):
+    """Tolerance-free gate on the predicated path.
+
+    A[i,:] = e_j gives a single non-zero term per dot product, exact in fp32 and exactly
+    representable in bf16. Any error in the row predicate, the zero-fill, or the store mask
+    shows up as a bitwise mismatch instead of a number to argue about.
+    """
+    torch = torch_cuda
+    N, K = 3072, 3072
+    j = (torch.arange(M, device="cuda") * 37) % K
+    a = torch.zeros((M, K), device="cuda", dtype=torch.float32)
+    a[torch.arange(M, device="cuda"), j] = 1.0
+    a8 = a.to(torch.float8_e4m3fn)
+    b8 = torch.randn((N, K), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
+    out = matmul_fp8(a8, b8)
+    torch.cuda.synchronize()
+    expected = b8.float()[:, j].T.contiguous().to(torch.bfloat16)
+    assert torch.equal(out, expected), (
+        f"M={M}: {(out != expected).sum().item()}/{M * N} elements differ from an exactly "
+        f"representable result -- M predication or the store mask is wrong")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M", [1, 33, 255])
+def test_arbitrary_m_blockwise(torch_cuda, fp8_blockwise, M):
+    """Blockwise under a partial M tile: the per-row scale lookup must stay in range too."""
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    N, K = 3072, 3072
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    out = ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+    torch.cuda.synchronize()
+    assert out.shape == (M, N) and torch.isfinite(out).all()
+    ref = _blockwise_ref(torch, a8, sa, b8, sb)
+    maxerr = (out.float() - ref).abs().max().item()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           x.float().pow(2).mean().sqrt().item(),
+                           w.float().pow(2).mean().sqrt().item())
+    assert maxerr < tol, f"M={M} blockwise: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M", [1, 33, 127])
+def test_partial_m_tile_writes_nothing_past_row_m(torch_cuda, matmul_fp8, fp8_blockwise, M):
+    """The core risk of predication: a partial tile must not store its padding rows.
+
+    Poisons a block large enough for the output plus a tail and frees it, so the caching
+    allocator can serve the kernel's output from that block; then allocates the tail, which
+    lands immediately after the output. Padding rows carry zero-filled accumulators, so an
+    escaped store turns the poison into zeros.
+
+    Adjacency is asserted, not assumed: if the allocator lays the two tensors out differently
+    the test skips rather than passing vacuously. compute-sanitizer would be the authoritative
+    check but is not installed in the validation container, so this is the strongest bounds
+    evidence available here -- it caught nothing, and it does exercise the real store path.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    N, K = 3072, 3072
+    POISON = 1.5
+    a8, _ = _q(torch, (M, K))
+    b8, _ = _q(torch, (N, K))
+    sa_bw = torch.ones((M, K // 128), device="cuda")
+    sb_bw = torch.ones((N // 128, K // 128), device="cuda")
+    tail = 1 << 15
+
+    cases = (("per-tensor", lambda: matmul_fp8(a8, b8)),
+             ("blockwise", lambda: fp8_blockwise.matmul_fp8_blockwise(a8, b8, sa_bw, sb_bw)))
+    for name, fn in cases:
+        # Empty the pool first so the poisoned block is the only one the next allocation can be
+        # served from -- without this the allocator often has a better-fitting cached block and
+        # the check degrades into a skip.
+        torch.cuda.empty_cache()
+        block = torch.full((M * N + tail,), POISON, device="cuda", dtype=torch.bfloat16)
+        base = block.data_ptr()
+        del block                                    # returns to the pool, contents intact
+        out = fn()
+        torch.cuda.synchronize()
+        guard = torch.empty((tail,), device="cuda", dtype=torch.bfloat16)
+        if out.data_ptr() != base or guard.data_ptr() != base + M * N * 2:
+            pytest.skip(f"{name}: allocator did not lay out output+tail contiguously; "
+                        f"use compute-sanitizer for an authoritative bounds check")
+        assert torch.equal(guard, torch.full_like(guard, POISON)), (
+            f"M={M} {name}: {(guard != POISON).sum().item()} bf16 elements past the end of the "
+            f"(M,N) output were overwritten -- the store predicate lets padding rows through")
+        del out, guard
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M", [64, 256, 1024])
+def test_tile_ladder_agrees_across_sizes(torch_cuda, matmul_fp8, fp8_variants, M):
+    """The dispatcher may pick different tiles at different M; they must all be correct.
+
+    Compares the shipped path against the explicit 128x192 variant, which is a fixed reference
+    independent of the picker. Tiles differ in accumulation order, so this is a budget check,
+    not a bitwise one -- the bitwise gates live in the one-hot tests.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    N, K = 3072, 3072
+    a8, a_deq = _q(torch, (M, K))
+    b8, b_deq = _q(torch, (N, K))
+    one = torch.ones(1, device="cuda")
+    shipped = matmul_fp8(a8, b8).float()
+    ref_tile = fp8_variants.forward_fp8_v(a8, b8, one, one, 1).float()   # v1 = 128x192 P2
+    torch.cuda.synchronize()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           a_deq.pow(2).mean().sqrt().item(), b_deq.pow(2).mean().sqrt().item())
+    d = (shipped - ref_tile).abs().max().item()
+    assert d < tol, (
+        f"M={M}: dispatched tile disagrees with the 128x192 reference by {d:.3e} "
+        f"(budget {tol:.3e})")

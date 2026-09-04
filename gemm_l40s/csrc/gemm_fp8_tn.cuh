@@ -32,6 +32,15 @@
 //                         every shape (bench/data/fp8_sweep.log). Kept for reference.
 //                  Measured on L40S, 128x192 8 warps: raw 47.5us, n=2 49.2us (+3.5%, no spill),
 //                  n=4 58.1us (spills), per-atom 54.5us. n=2 is the shipped default.
+//   M predication  M is arbitrary (decode batch sizes are 1, 7, 33...). The A-operand G2S copy
+//                  uses SM80_CP_ASYNC_CACHEGLOBAL_ZFILL driven by copy_if: Copy_Atom::call
+//                  detects traits.with(bool) and routes the predicate into cp.async's src_size
+//                  operand, so out-of-range rows are zero-filled in smem rather than skipped --
+//                  no smem pre-clear, and it composes with the rotating pipeline. Zeroed A rows
+//                  make their accumulators exactly 0, so the epilogue only has to suppress the
+//                  stores (copy_if on UniversalCopy has no with(bool) -> it skips) and clamp the
+//                  per-row scale index so no out-of-range scale is dereferenced.
+//                  N and K keep their divisibility contract (N%kTileN, K%64); only M is free.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -106,13 +115,17 @@ struct GemmConfig {
   // bounds (measured: illegal memory access for 192 rows / 128-row tiler at 16 warps)
   static_assert(kTileM % kG2SThrM == 0 && kTileN % kG2SThrM == 0,
                 "kTileM and kTileN must be multiples of the G2S row tiler kThreadNum/(kTileK/16)");
-  using g2s_copy_atom = Copy_Atom<Copy_Traits<SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>>, TIn>;
-  using G2SCopyA = decltype(make_tiled_copy(
-      g2s_copy_atom{},
-      make_layout(make_shape(Int<kG2SThrM>{}, Int<kG2SThrK>{}),
-                  make_stride(Int<kG2SThrK>{}, Int<1>{})),
-      make_layout(make_shape(Int<1>{}, Int<kG2SVec>{}))));
-  using G2SCopyB = G2SCopyA;
+  // A is predicated along M (arbitrary M): ZFILL so out-of-range rows land as zeros in smem.
+  // B is not (N keeps its divisibility contract), so it stays on the cheaper non-ZFILL atom.
+  using g2s_copy_atom_a =
+      Copy_Atom<Copy_Traits<SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>>, TIn>;
+  using g2s_copy_atom_b =
+      Copy_Atom<Copy_Traits<SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>>, TIn>;
+  using G2SThrLayout = decltype(make_layout(make_shape(Int<kG2SThrM>{}, Int<kG2SThrK>{}),
+                                            make_stride(Int<kG2SThrK>{}, Int<1>{})));
+  using G2SValLayout = decltype(make_layout(make_shape(Int<1>{}, Int<kG2SVec>{})));
+  using G2SCopyA = decltype(make_tiled_copy(g2s_copy_atom_a{}, G2SThrLayout{}, G2SValLayout{}));
+  using G2SCopyB = decltype(make_tiled_copy(g2s_copy_atom_b{}, G2SThrLayout{}, G2SValLayout{}));
 
   // smem -> registers: ldmatrix.x4, 16B per thread-row, 8-bit elements
   using s2r_copy_atom = Copy_Atom<Copy_Traits<SM75_U32x4_LDSM_N>, TIn>;
@@ -186,15 +199,15 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
   Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(m, k), make_stride(k, Int<1>{}));
   Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr), make_shape(n, k), make_stride(k, Int<1>{}));
   Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
-  // scales as (M, N) broadcast views: stride 0 along the axis they do not vary on
-  Tensor Sa = make_tensor(make_gmem_ptr(sa), make_shape(m, n), make_stride(sa_stride, Int<0>{}));
-  Tensor Sb = make_tensor(make_gmem_ptr(sb), make_shape(m, n), make_stride(Int<0>{}, sb_stride));
 
   Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}), make_coord(iy, _));
   Tensor gB = local_tile(B, make_tile(Int<kTileN>{}, Int<kTileK>{}), make_coord(ix, _));
   Tensor gD = local_tile(D, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
-  Tensor gSa = local_tile(Sa, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
-  Tensor gSb = local_tile(Sb, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+
+  // global (m, n) coordinate of every output element -- pure index arithmetic, no registers.
+  // Used for the per-row/per-column scale lookup and for the M-bound store predicate.
+  Tensor cD = make_identity_tensor(make_shape(m, n));
+  Tensor gcD = local_tile(cD, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
 
   auto sA = make_tensor(make_smem_ptr(Ashm), SmemLayoutA{});
   auto sB = make_tensor(make_smem_ptr(Bshm), SmemLayoutB{});
@@ -231,6 +244,19 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto tBgB_copy = g2s_thr_copy_b.partition_S(gB);
   auto tBsB_copy = g2s_thr_copy_b.partition_D(sB);
 
+  // M-bound predicate for A. Block-local row coord vs the rows this CTA actually owns; the
+  // ZFILL atom turns a false predicate into a zero-fill, so those smem rows are 0 and their
+  // accumulators come out exactly 0. K needs no predicate (K % kTileK == 0 by contract).
+  Tensor cA = make_identity_tensor(make_shape(Int<kTileM>{}, Int<kTileK>{}));
+  Tensor tAcA = g2s_thr_copy_a.partition_S(cA);
+  Tensor tApA = make_tensor<bool>(make_shape(size<1>(tAsA_copy), size<2>(tAsA_copy)),
+                                  Stride<_1, _0>{});
+  const int residue_m = m - iy * kTileM;
+#pragma unroll
+  for (int mi = 0; mi < size<0>(tApA); ++mi) {
+    tApA(mi, 0) = get<0>(tAcA(0, mi, 0)) < residue_m;
+  }
+
   int itile_to_read = 0;
   int ismem_read = 0;
   int ismem_write = 0;
@@ -238,7 +264,7 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
   // prologue: kStage-1 tiles in flight
 #pragma unroll
   for (int istage = 0; istage < kStage - 1; ++istage) {
-    cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, istage), tAsA_copy(_, _, _, istage));
+    cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, istage), tAsA_copy(_, _, _, istage));
     cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, istage), tBsB_copy(_, _, _, istage));
     cp_async_fence();
     ++itile_to_read;
@@ -267,7 +293,8 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
       cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik_next, ismem_read), tCrB_view(_, _, ik_next));
       if (ik == 0) {
         if (itile_to_read < ntile) {
-          cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, itile_to_read), tAsA_copy(_, _, _, ismem_write));
+          cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, itile_to_read),
+                        tAsA_copy(_, _, _, ismem_write));
           cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, itile_to_read), tBsB_copy(_, _, _, ismem_write));
           ++itile_to_read;
           ismem_write = (ismem_write + 1) % kStage;
@@ -305,12 +332,16 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
     for (int i = 0; i < size(tCrD); ++i) tCrD(i) += tCrAcc(i);
   }
 
-  // epilogue 1: scales, in fp32, before any rounding
-  auto tCgSa = thr_mma.partition_C(gSa);
-  auto tCgSb = thr_mma.partition_C(gSb);
+  // epilogue 1: scales, in fp32, before any rounding.
+  // Rows >= m hold exactly 0 (ZFILL), so their scale value is irrelevant -- the row index is
+  // clamped purely so no out-of-range scale element is dereferenced.
+  auto tCcD = thr_mma.partition_C(gcD);
+  const int m_last = m - 1;
 #pragma unroll
   for (int i = 0; i < size(tCrD); ++i) {
-    tCrD(i) = tCrD(i) * tCgSa(i) * tCgSb(i);
+    auto c = tCcD(i);
+    const int mr = get<0>(c) < m_last ? get<0>(c) : m_last;
+    tCrD(i) = tCrD(i) * sa[mr * sa_stride] * sb[get<1>(c) * sb_stride];
   }
 
   // epilogue 2: fp32 regs -> bf16 -> smem (reusing the consumed sA stage) -> 16B stores
@@ -330,6 +361,17 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto tCgC_s2gx = group_modes<1, 3>(tCgC_s2g);
   auto tCrC_r2sx = group_modes<1, 3>(tCrC_r2s);
 
+  // M-bound predicate for the stores. UniversalCopy has no with(bool), so copy_if *skips*
+  // out-of-range stores -- which is exactly right here (never write past row m). One 16B store
+  // covers 8 contiguous n in a single row, so a per-(CPY_MN) row predicate is the right grain.
+  auto tCcC_s2gx = group_modes<1, 3>(s2g_thr_copy_c.partition_D(gcD));
+  Tensor tCpC = make_tensor<bool>(make_shape(size<0>(tCgC_s2gx), size<1>(tCgC_s2gx)),
+                                  Stride<_0, _1>{});
+#pragma unroll
+  for (int i = 0; i < size<1>(tCgC_s2gx); ++i) {
+    tCpC(0, i) = get<0>(tCcC_s2gx(0, i)) < m;
+  }
+
   int step = size<3>(tCsC_r2s);
 #pragma unroll
   for (int i = 0; i < size<1>(tCrC_r2sx); i += step) {
@@ -346,7 +388,7 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
     __syncthreads();
 #pragma unroll
     for (int j = 0; j < step; ++j) {
-      cute::copy(s2g_tiled_copy_c, tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
+      cute::copy_if(s2g_tiled_copy_c, tCpC(_, i + j), tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
     }
     __syncthreads();
   }
@@ -450,13 +492,24 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto tBgB_copy = g2s_thr_copy_b.partition_S(gB);
   auto tBsB_copy = g2s_thr_copy_b.partition_D(sB);
 
+  // M-bound predicate for A (see gemm_fp8_tn): ZFILL zeroes the rows this CTA does not own.
+  Tensor cA = make_identity_tensor(make_shape(Int<kTileM>{}, Int<kTileK>{}));
+  Tensor tAcA = g2s_thr_copy_a.partition_S(cA);
+  Tensor tApA = make_tensor<bool>(make_shape(size<1>(tAsA_copy), size<2>(tAsA_copy)),
+                                  Stride<_1, _0>{});
+  const int residue_m = m - iy * kTileM;
+#pragma unroll
+  for (int mi = 0; mi < size<0>(tApA); ++mi) {
+    tApA(mi, 0) = get<0>(tAcA(0, mi, 0)) < residue_m;
+  }
+
   int itile_to_read = 0;
   int ismem_read = 0;
   int ismem_write = 0;
 
 #pragma unroll
   for (int istage = 0; istage < kStage - 1; ++istage) {
-    cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, istage), tAsA_copy(_, _, _, istage));
+    cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, istage), tAsA_copy(_, _, _, istage));
     cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, istage), tBsB_copy(_, _, _, istage));
     cp_async_fence();
     ++itile_to_read;
@@ -485,7 +538,8 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
       cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik_next, ismem_read), tCrB_view(_, _, ik_next));
       if (ik == 0) {
         if (itile_to_read < ntile) {
-          cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, itile_to_read), tAsA_copy(_, _, _, ismem_write));
+          cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, itile_to_read),
+                        tAsA_copy(_, _, _, ismem_write));
           cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, itile_to_read), tBsB_copy(_, _, _, ismem_write));
           ++itile_to_read;
           ismem_write = (ismem_write + 1) % kStage;
@@ -499,10 +553,13 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
       const int kb = (itile * kTileK) / kScaleBlk;
       const float *sa_kb = sa + kb;   // sa[m, kb] at m * kb_stride + kb
       const float *sb_kb = sb + kb;   // sb[nb, kb] at nb * kb_stride + kb
+      const int m_last = m - 1;
 #pragma unroll
       for (int i = 0; i < size(tCrD); ++i) {
         auto c = tCcD(i);
-        const float s = __ldg(sa_kb + get<0>(c) * kb_stride) *
+        // rows >= m carry an exactly-zero accumulator; clamp only to keep the load in range
+        const int mr = get<0>(c) < m_last ? get<0>(c) : m_last;
+        const float s = __ldg(sa_kb + mr * kb_stride) *
                         __ldg(sb_kb + (get<1>(c) / kScaleBlk) * kb_stride);
         tCrD(i) = fmaf(tCrAcc(i), s, tCrD(i));
       }
@@ -527,6 +584,17 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto tCgC_s2gx = group_modes<1, 3>(tCgC_s2g);
   auto tCrC_r2sx = group_modes<1, 3>(tCrC_r2s);
 
+  // M-bound predicate for the stores. UniversalCopy has no with(bool), so copy_if *skips*
+  // out-of-range stores -- which is exactly right here (never write past row m). One 16B store
+  // covers 8 contiguous n in a single row, so a per-(CPY_MN) row predicate is the right grain.
+  auto tCcC_s2gx = group_modes<1, 3>(s2g_thr_copy_c.partition_D(gcD));
+  Tensor tCpC = make_tensor<bool>(make_shape(size<0>(tCgC_s2gx), size<1>(tCgC_s2gx)),
+                                  Stride<_0, _1>{});
+#pragma unroll
+  for (int i = 0; i < size<1>(tCgC_s2gx); ++i) {
+    tCpC(0, i) = get<0>(tCcC_s2gx(0, i)) < m;
+  }
+
   int step = size<3>(tCsC_r2s);
 #pragma unroll
   for (int i = 0; i < size<1>(tCrC_r2sx); i += step) {
@@ -543,7 +611,7 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
     __syncthreads();
 #pragma unroll
     for (int j = 0; j < step; ++j) {
-      cute::copy(s2g_tiled_copy_c, tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
+      cute::copy_if(s2g_tiled_copy_c, tCpC(_, i + j), tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
     }
     __syncthreads();
   }
@@ -559,9 +627,9 @@ inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torc
   TORCH_CHECK(a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous(),
               "gemm_fp8 expects contiguous CUDA tensors; A is (M,K), B is (N,K)");
   TORCH_CHECK(b.size(1) == k, "K mismatch: A is (", m, ",", k, "), B is (", n, ",", b.size(1), ")");
-  TORCH_CHECK(m % Config::kTileM == 0 && n % Config::kTileN == 0 && k % Config::kTileK == 0,
-              "gemm_fp8 requires M%", Config::kTileM, "==0, N%", Config::kTileN, "==0, K%",
-              Config::kTileK, "==0; got ", m, "x", n, "x", k, " (no predication yet)");
+  TORCH_CHECK(m > 0 && n % Config::kTileN == 0 && k % Config::kTileK == 0,
+              "gemm_fp8 requires M>0 (any M -- predicated), N%", Config::kTileN, "==0, K%",
+              Config::kTileK, "==0; got ", m, "x", n, "x", k);
   TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_b.scalar_type() == at::kFloat &&
               scale_a.is_cuda() && scale_b.is_cuda() && scale_a.is_contiguous() && scale_b.is_contiguous(),
               "scales must be contiguous float32 CUDA tensors");
@@ -574,7 +642,7 @@ inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torc
 
   auto kern = gemm_fp8_tn<Config>;
   cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
-  dim3 grid(n / Config::kTileN, m / Config::kTileM);
+  dim3 grid(n / Config::kTileN, (m + Config::kTileM - 1) / Config::kTileM);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
       scale_a.data_ptr<float>(), scale_a.numel() == 1 ? 0 : 1,
@@ -592,8 +660,8 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
               "gemm_fp8_blockwise expects contiguous CUDA tensors; A is (M,K), B is (N,K)");
   TORCH_CHECK(b.size(1) == k, "K mismatch: A is (", m, ",", k, "), B is (", n, ",", b.size(1), ")");
   TORCH_CHECK(k % 128 == 0, "blockwise scales use 128-wide K groups; K=", k, " is not a multiple");
-  TORCH_CHECK(m % Config::kTileM == 0 && n % Config::kTileN == 0 && k % Config::kTileK == 0,
-              "gemm_fp8_blockwise requires M%", Config::kTileM, "==0, N%", Config::kTileN,
+  TORCH_CHECK(m > 0 && n % Config::kTileN == 0 && k % Config::kTileK == 0,
+              "gemm_fp8_blockwise requires M>0 (any M -- predicated), N%", Config::kTileN,
               "==0, K%", Config::kTileK, "==0; got ", m, "x", n, "x", k);
   const int kb = k / 128, nb = (n + 127) / 128;
   TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_a.is_cuda() && scale_a.is_contiguous() &&
@@ -607,7 +675,7 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
 
   auto kern = gemm_fp8_blockwise_tn<Config>;
   cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
-  dim3 grid(n / Config::kTileN, m / Config::kTileM);
+  dim3 grid(n / Config::kTileN, (m + Config::kTileM - 1) / Config::kTileM);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
       scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), m, n, k);
