@@ -36,3 +36,6 @@
 | 梯子的第一个测点 | 从相对冷的状态起测，K=512 两轮给出 1.40× 与 0.93×（`_scaled_mm` 45.4→66.1us） | 预热覆盖到第一个真实测点，或首位插一个丢弃的哑测点 | `ladders.log` vs `ladders_mnk_fixed.log` |
 | 用「重跑」代替「对照」 | 重复只能测噪声，解耦不了混淆变量：顺序梯子里「K 更大」与「跑得更靠后」完全混淆 | 配对测量（同迭代内紧邻计时）让共模时钟在比值中抵消 + bootstrap CI + 事先定死判据 | `k_dip_ab.log` |
 | 只看比值判断性能异常 | 比值下降有两种成因——我方变慢或对方变快。K=8192 的「凹陷」实为 `_scaled_mm` 在 K≈7936 换 kernel 变快 9%，我方曲线完全平滑 | 看双方绝对值并除掉线性趋势（如 us-per-1k-K） | `k_dip_mechanism.log` |
+| X-macro 的 tile 表里放模板 Config | 预处理器在编译器看到模板前就按逗号切参数，`GemmConfig<128,192,64,3,2,4,2>` 被当成 7 个实参 → "passed 10 arguments, but takes just 3" | 二选一：(a) Config 放最后、行宏收 `...`/`__VA_ARGS__`；(b) 先给 Config 起类型别名，行里就没有逗号——出货表 `gemm_fp8_tn.cu` 用的是 (b)，所以从没踩过 | `bench/tile_table.hpp` 头注释 |
+| 照名字猜 MMA 累加器的 (m,n) 归属 | `SM80/89` 原子的两个 sub-mode 与 "(rows, cols)" 直觉相反：实测 **m 由 `(v1, im)` 决定、n 由 `(v0, in)` 决定** | 任何按 (m,n) 分组的 epilogue 优化（scale 去重、按行归约）先用 `bench/probe_layout.cu` 打印真实坐标 | 猜错导致 8 个测试挂、98304 元素错 49113 |
+| 给已接近寄存器上限的 kernel 加"省算力"的缓存 | blockwise 128×192 本就 255 regs + 72B spill；scale 去重再吃 ~20 regs，省下的乘法抵不过多出来的 spill | 加缓存前先量 `regs`/`lmem`（`tile_table.hpp` 的 `base_attrs`）；已 spill 的 tile 只能减寄存器不能加 | 1024×3072×3072 冷态 1.22× → 1.14×，已回滚 |
