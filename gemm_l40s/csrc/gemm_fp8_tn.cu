@@ -1,4 +1,5 @@
 #include <cmath>
+#include <optional>
 #include <vector>
 
 #include "fp8_tiles.hpp"
@@ -93,9 +94,32 @@ DEFINE_PICKER(pick_tile_bw, FP8_BW_TILES)
 
 }  // namespace
 
+// Output buffer for the entry points below.
+//
+// An `out` a caller owns is what makes these ops usable inside a CUDA graph and inside vLLM:
+// capture needs the address fixed across replays, and allocating here would either pull the
+// caching allocator into the graph's private pool or hand back a fresh pointer each call.
+// It also removes the allocation from the measured path -- at decode shapes the whole eager
+// call is ~18us of which only 3-8us is GPU work (bench/data/graph_vs_eager.log).
+torch::Tensor resolve_out(const std::optional<torch::Tensor> &out, const torch::Tensor &a,
+                          const torch::Tensor &b) {
+  const auto m = a.size(0), n = b.size(0);
+  if (!out.has_value()) {
+    return torch::empty({m, n}, a.options().dtype(torch::kBFloat16));
+  }
+  const torch::Tensor &d = *out;
+  TORCH_CHECK(d.scalar_type() == at::kBFloat16 && d.is_cuda() && d.is_contiguous(),
+              "out must be a contiguous bf16 CUDA tensor, got ", d.scalar_type(), " on ",
+              d.device());
+  TORCH_CHECK(d.dim() == 2 && d.size(0) == m && d.size(1) == n,
+              "out must be (", m, ",", n, "), got ", d.sizes());
+  return d;
+}
+
 torch::Tensor forward_fp8(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
-                          torch::Tensor scale_b) {
-  auto d = torch::empty({a.size(0), b.size(0)}, a.options().dtype(torch::kBFloat16));
+                          torch::Tensor scale_b,
+                          std::optional<torch::Tensor> out) {
+  auto d = resolve_out(out, a, b);
   const int m = static_cast<int>(a.size(0)), n = static_cast<int>(b.size(0));
   switch (pick_tile_pt(m, n)) {
 #define X(id, alias, TM, TN) \
@@ -111,8 +135,9 @@ torch::Tensor forward_fp8(torch::Tensor a, torch::Tensor b, torch::Tensor scale_
 }
 
 torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
-                                    torch::Tensor scale_b) {
-  auto d = torch::empty({a.size(0), b.size(0)}, a.options().dtype(torch::kBFloat16));
+                                    torch::Tensor scale_b,
+                                    std::optional<torch::Tensor> out) {
+  auto d = resolve_out(out, a, b);
   const int m = static_cast<int>(a.size(0)), n = static_cast<int>(b.size(0));
   switch (pick_tile_bw(m, n)) {
 #define X(id, alias, TM, TN) \

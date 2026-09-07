@@ -1,0 +1,31 @@
+[gpu] NVIDIA L40S
+eager = python call incl. launch; graph = GPU time under replay
+
+shape              M |  ours eager ours graph  overhead |  tri eager tri graph |  graph-vs-graph
+[vllm-extracted] default config (no tuned json for N=4096,K=2048)
+q_proj             1 |       17.9u       5.1u     12.8u |      73.5u     27.3u |           5.40x
+q_proj            16 |       17.6u       5.3u     12.4u |      64.0u     18.0u |           3.43x
+q_proj            64 |       18.1u       7.2u     11.0u |      64.0u     18.0u |           2.51x
+q_proj           256 |       22.0u      14.1u      7.9u |      70.8u     19.6u |           1.39x
+[vllm-extracted] default config (no tuned json for N=5120,K=2048)
+qkv merged         1 |       17.8u       5.4u     12.5u |      76.9u     30.4u |           5.69x
+qkv merged        16 |       17.9u       5.4u     12.5u |      64.8u     18.4u |           3.38x
+qkv merged        64 |       18.3u       7.4u     10.9u |      64.4u     18.1u |           2.44x
+qkv merged       256 |       28.8u      20.1u      8.7u |      72.5u     24.2u |           1.20x
+[vllm-extracted] default config (no tuned json for N=2048,K=4096)
+o_proj             1 |       18.3u       8.2u     10.0u |      82.4u     37.2u |           4.52x
+o_proj            16 |       18.4u       8.4u     10.1u |      80.8u     34.9u |           4.18x
+o_proj            64 |       18.4u       9.0u      9.4u |      80.3u     35.0u |           3.88x
+o_proj           256 |       24.1u      16.6u      7.5u |      88.2u     37.0u |           2.23x
+[vllm-extracted] default config (no tuned json for N=1536,K=2048)
+moe gate_up        1 |       17.9u       4.8u     13.0u |      64.5u     19.0u |           3.94x
+moe gate_up       16 |       17.9u       4.9u     12.9u |      63.6u     17.8u |           3.62x
+moe gate_up       64 |       17.9u       5.4u     12.5u |      63.7u     17.8u |           3.29x
+moe gate_up      256 |       18.4u       7.5u     10.9u |      63.9u     18.2u |           2.43x
+[vllm-extracted] default config (no tuned json for N=2048,K=768)
+moe down           1 |       18.0u       2.8u     15.1u |      58.9u     10.0u |           3.50x
+moe down          16 |       18.0u       2.9u     15.0u |      59.0u      7.7u |           2.63x
+moe down          64 |       18.0u       3.3u     14.6u |      59.2u      7.8u |           2.34x
+moe down         256 |       17.9u       5.0u     13.0u |      59.4u      8.2u |           1.66x
+
+DONE

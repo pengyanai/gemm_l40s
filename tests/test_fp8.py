@@ -982,3 +982,79 @@ def test_blockwise_ktilek_divides_the_scale_block(fp8_blockwise):
         for N in (3072, 4096):
             _, _, _, tk, _ = fp8_blockwise.fp8_tile_choice(M, N, blockwise=True)
             assert 128 % tk == 0, f"M={M}, N={N}: kTileK={tk} does not divide the 128-K scale block"
+
+
+# --------------------------------------------------------------------------------------
+# out= : a caller-owned output buffer. Required for CUDA graph capture (the address has to be
+# fixed across replays) and for landing in a serving stack that owns its buffers.
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("blockwise", [False, True])
+def test_out_matches_allocating_form(torch_cuda, fp8_blockwise, blockwise):
+    torch = torch_cuda
+    ops = fp8_blockwise
+    M, N, K = 256, 512, 2048
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    if blockwise:
+        a8, sa = ops.quant_fp8_activation(x)
+        b8, sb = ops.quant_fp8_weight(w)
+        call = lambda out=None: ops.matmul_fp8_blockwise(a8, b8, sa, sb, out=out)  # noqa: E731
+    else:
+        a8, b8 = (x / 448).to(torch.float8_e4m3fn), (w / 448).to(torch.float8_e4m3fn)
+        call = lambda out=None: ops.matmul_fp8(a8, b8, out=out)  # noqa: E731
+
+    want = call()
+    buf = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    got = call(out=buf)
+    assert got.data_ptr() == buf.data_ptr(), "out= must write into the caller's buffer"
+    assert torch.equal(got, want), "out= form disagrees with the allocating form"
+
+
+@pytest.mark.parametrize("bad", ["dtype", "shape", "noncontig"])
+def test_out_rejects_wrong_buffer(torch_cuda, fp8_blockwise, bad):
+    torch = torch_cuda
+    ops = fp8_blockwise
+    M, N, K = 128, 256, 2048
+    a8 = (torch.randn((M, K), device="cuda", dtype=torch.bfloat16) / 448).to(torch.float8_e4m3fn)
+    b8 = (torch.randn((N, K), device="cuda", dtype=torch.bfloat16) / 448).to(torch.float8_e4m3fn)
+    if bad == "dtype":
+        buf = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    elif bad == "shape":
+        buf = torch.empty((M, N + 128), device="cuda", dtype=torch.bfloat16)
+    else:
+        buf = torch.empty((M, N * 2), device="cuda", dtype=torch.bfloat16)[:, ::2]
+    with pytest.raises(RuntimeError):
+        ops.matmul_fp8(a8, b8, out=buf)
+
+
+def test_out_is_cuda_graph_capturable(torch_cuda, fp8_blockwise):
+    """The reason out= exists: replaying must reuse the same buffer and give the same answer.
+
+    Capture is also what makes the kernel's real cost visible -- eager calls at decode shapes
+    are ~18us of which only 3-8us is GPU work (bench/data/graph_vs_eager.log).
+    """
+    torch = torch_cuda
+    ops = fp8_blockwise
+    M, N, K = 64, 1536, 2048
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    buf = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    want = ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            ops.matmul_fp8_blockwise(a8, b8, sa, sb, out=buf)
+    torch.cuda.current_stream().wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.matmul_fp8_blockwise(a8, b8, sa, sb, out=buf)
+    buf.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(buf, want), "graph replay disagrees with the eager result"

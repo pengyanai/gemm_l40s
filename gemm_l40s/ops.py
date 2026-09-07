@@ -55,19 +55,20 @@ def matmul(a, b, bias=None):
     return gemm_l40s.forward_bias(a, b, bias)
 
 
-def matmul_fp8(a, b, scale_a=None, scale_b=None):
+def matmul_fp8(a, b, scale_a=None, scale_b=None, out=None):
     """e4m3 GEMM  (a:(M,K) @ b:(N,K)^T) * scale_a[M] * scale_b[N] -> bf16 (M,N).
 
     fp32 accumulate. scale_* may be a python float (per-tensor), a 1-element tensor, or a
     float32 tensor of length M / N (per-row / per-column).
     Contract: M is arbitrary (predicated), K%64, and N a multiple of 64 -- 192 and 128 are the
-    fast tiles. The tile is picked per call by wave occupancy so small decode batches still fill
-    the GPU (gemm_fp8_tn.cu).
+    fast tiles. The tile is picked per call by the cost model in gemm_fp8_tn.cu.
+    Pass `out` (contiguous bf16 (M,N)) to write into a buffer you own -- required for CUDA graph
+    capture, and it drops the allocation from a call whose GPU time is only a few microseconds.
     """
     dev = a.device
     sa = _as_scale(scale_a, dev)
     sb = _as_scale(scale_b, dev)
-    return gemm_l40s.forward_fp8(a, b, sa, sb)
+    return gemm_l40s.forward_fp8(a, b, sa, sb, out)
 
 
 # Allocating a fresh ones(1) per call costs two extra kernel launches, which is ~18us --
@@ -89,7 +90,7 @@ def _as_scale(s, device):
     return s.to(device=device, dtype=torch.float32).contiguous().reshape(-1)
 
 
-def matmul_fp8_blockwise(a, b, scale_a, scale_b):
+def matmul_fp8_blockwise(a, b, scale_a, scale_b, out=None):
     """e4m3 GEMM with DeepSeek-V3 / W8A8 blockwise scales -> bf16 (M,N).
 
     a: (M,K) e4m3, scale_a: (M, K/128) fp32     -- per-token, per-128-K-group
@@ -97,8 +98,9 @@ def matmul_fp8_blockwise(a, b, scale_a, scale_b):
     Contract: M is arbitrary (predicated), K%128 (128-wide scale groups), and N a multiple
     of 64. scale_a must still have one row per real m.
     Scales are applied in fp32 during accumulator promotion.
+    Pass `out` (contiguous bf16 (M,N)) to write into a buffer you own -- see matmul_fp8.
     """
-    return gemm_l40s.forward_fp8_blockwise(a, b, scale_a.contiguous(), scale_b.contiguous())
+    return gemm_l40s.forward_fp8_blockwise(a, b, scale_a.contiguous(), scale_b.contiguous(), out)
 
 
 _E4M3_MAX = 448.0
