@@ -5,7 +5,7 @@
 
 | # | 现象 | 根因 | 规避 | 证据 |
 |---|---|---|---|---|
-| 1 | L2 group-M rasterization 无收益，大 shape 反慢 4-8% | L40S 96MB L2 装得下整个 B；A 已沿 grid.x 天然复用 | 别做；A100/H100 的经验不迁移 | `round2_bf16_swizzle.log` |
+| 1 | L2 group-M rasterization 无收益，大 shape 反慢 4-8% | **前提是 96MB L2 装得下整个 B**；A 已沿 grid.x 天然复用 | B 装得下就别做。⚠️ 前提会被违反：lm_head 的 B 有 297MB，此时 N-fast 网格每行 M-block 都要重读整个 B，换成 M-fast 拿到 **1.72-2.18×**（见 `mfast_grid_ab.log`，`prefer_m_fast()` 按 N·K vs L2 运行时判断） | `round2_bf16_swizzle.log` |
 | 2 | "fp16 累加比 f32 快 2.2×"是假象 | 对照组 f32acc 寄存器溢出（255+256B lmem）；无溢出对照仅 1.06× | 做累加位宽 A/B 前先查 `lmem` | `round1_full.log`，[定律 2](DESIGN_RULES.md) |
 | 3 | 16-warp 全配置溢出 + 全 shape 落后 | `__launch_bounds__(512)` 把寄存器上限压到 128/线程 | promotion 类 kernel ≤8 warp | `fp8_sweep.log` |
 | 4 | 16-warp 下 `illegal memory access` | tile 行数除不尽 G2S 行 tiler `kThreadNum/(kTileK/16)`，cute 静默越界 | `static_assert` 已加进 `gemm_fp8_tn.cuh` | [定律 4](DESIGN_RULES.md) |
@@ -47,3 +47,4 @@
 | 把占用率当吞吐倍数（`waves = CTA/(SM×occ)`） | 同 SM 上并存的 CTA 共用 tensor core，occ 买的是延迟遮蔽不是两倍吞吐；写进分母后"占用率高"反成扣分项，且窄 tile 翻倍的 CTA 数被 occ 精确抵消 → 候选全平票 | 轮数只除 SM 数；占用率不进打分。实测 M=16 由此选错 tile 慢 **4.03×** | `grid_sweep.csv`，`tile_cost()` |
 | 用启发式绕过缺项的打分函数 | "最宽优先 + 空转才让路"治住了大 M，但它只是把"窄 tile 多读操作数"硬编码成顺序偏好；病因还在，换个区间就复发 | 把缺的项写进代价（流量项、promotion 项），argmin 直接可用，启发式随之删除 | 定律 1 改写前后 |
 | 拿一张表既拟合又验证 | 8 个点上调出来的判据无法区分机制与噪声 | 网格按一个自由维度切两半（这里是 K），一半定常数一半只用来验；并检查常数是否落在平台中段 | K=4096 拟合 / K=8192 留出 |
+| 结论只记住了做法、丢掉了前提 | 「rasterization 在这张卡上无收益」被当成普适结论，但它成立仅因为 B 装得进 L2；换个 N 就反转（B=297MB 时该做法值 2.18×，B=64MB 时做了亏 9%） | 每条否定结论都要把**前提**一起记下来，并在新形状上先检查前提是否还成立 | `mfast_grid_ab.log` 七个 shape 按 B 是否超 L2 干净分成两组 |

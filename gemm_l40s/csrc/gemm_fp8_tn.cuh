@@ -174,7 +174,7 @@ template <typename Config>
 __global__ void __launch_bounds__(Config::kThreadNum)
 gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
             const float *sa, int sa_stride, const float *sb, int sb_stride,
-            int m, int n, int k) {
+            int m, int n, int k, int m_fast) {
   using namespace cute;
   using TIn = typename Config::TIn;
   using TOut = typename Config::TOut;
@@ -199,8 +199,9 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
   TIn *Bshm = Ashm + cute::cosize(SmemLayoutA{});
 
   int idx = threadIdx.x;
-  int ix = blockIdx.x;
-  int iy = blockIdx.y;
+  // m_fast swaps which grid axis walks N; see prefer_m_fast() for why and when.
+  int ix = m_fast ? blockIdx.y : blockIdx.x;   // N tile
+  int iy = m_fast ? blockIdx.x : blockIdx.y;   // M tile
 
   Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(m, k), make_stride(k, Int<1>{}));
   Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr), make_shape(n, k), make_stride(k, Int<1>{}));
@@ -420,7 +421,7 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
 template <typename Config>
 __global__ void __launch_bounds__(Config::kThreadNum)
 gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
-                      const float *sa, const float *sb, int m, int n, int k) {
+                      const float *sa, const float *sb, int m, int n, int k, int m_fast) {
   using namespace cute;
   using TIn = typename Config::TIn;
   using TOut = typename Config::TOut;
@@ -449,8 +450,9 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   TIn *Bshm = Ashm + cute::cosize(SmemLayoutA{});
 
   int idx = threadIdx.x;
-  int ix = blockIdx.x;
-  int iy = blockIdx.y;
+  // m_fast swaps which grid axis walks N; see prefer_m_fast() for why and when.
+  int ix = m_fast ? blockIdx.y : blockIdx.x;   // N tile
+  int iy = m_fast ? blockIdx.x : blockIdx.y;   // M tile
   const int kb_stride = k / kScaleBlk;   // columns of both scale tensors
 
   Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(m, k), make_stride(k, Int<1>{}));
@@ -635,10 +637,34 @@ inline void ensure_smem_cap(Kern kern) {
   (void)once;
 }
 
+// B is re-read once per row of the CTA grid. With N as the fast axis (the default) a row
+// sweeps every N tile, so by the time the next M row starts L2 has cycled through all of B and
+// every byte is fetched again. That is invisible while B fits in L2 -- which is exactly the
+// premise of the "L2 rasterisation does not pay on this card" note in docs/APPENDIX_PITFALLS.md
+// -- but an lm_head-sized N breaks the premise: at N=151936, K=2048 the fp8 B is 311 MB against
+// a 96 MB L2, and M=512 measured 3.9x the M=128 time, i.e. precisely its four M rows of
+// re-reads (bench/data/qwen3_moe_shapes.log).
+//
+// Making M the fast axis puts every M tile of one N tile in flight together, so that slice of B
+// is read once. It is only worth it when B actually misses L2, so the test is runtime.
+inline bool prefer_m_fast(int m, int n, int k, int tile_m, int tile_n) {
+  static const size_t l2_bytes = [] {
+    int dev = 0, bytes = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, dev);
+    return bytes > 0 ? size_t(bytes) : (size_t(96) << 20);
+  }();
+  const int m_blocks = (m + tile_m - 1) / tile_m;
+  const int n_blocks = n / tile_n;
+  // n_blocks becomes gridDim.y when swapped, which is capped at 65535.
+  return m_blocks > 1 && n_blocks <= 65535 && size_t(n) * size_t(k) > l2_bytes;
+}
+
 // Host-side launch helper shared by the shipped entry point and bench/variants_fp8.cu.
 template <typename Config>
 inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torch::Tensor &b,
-                            const torch::Tensor &scale_a, const torch::Tensor &scale_b) {
+                            const torch::Tensor &scale_a, const torch::Tensor &scale_b,
+                            int force_m_fast = -1) {
   const int m = a.size(0), k = a.size(1), n = b.size(0);
   TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
               "gemm_fp8 expects float8_e4m3fn inputs");
@@ -660,17 +686,22 @@ inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torc
 
   auto kern = gemm_fp8_tn<Config>;
   ensure_smem_cap<Config>(kern);
-  dim3 grid(n / Config::kTileN, (m + Config::kTileM - 1) / Config::kTileM);
+  const int n_blocks = n / Config::kTileN;
+  const int m_blocks = (m + Config::kTileM - 1) / Config::kTileM;
+  const int m_fast = force_m_fast >= 0
+                         ? force_m_fast
+                         : prefer_m_fast(m, n, k, Config::kTileM, Config::kTileN);
+  dim3 grid(m_fast ? m_blocks : n_blocks, m_fast ? n_blocks : m_blocks);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
       scale_a.data_ptr<float>(), scale_a.numel() == 1 ? 0 : 1,
-      scale_b.data_ptr<float>(), scale_b.numel() == 1 ? 0 : 1, m, n, k);
+      scale_b.data_ptr<float>(), scale_b.numel() == 1 ? 0 : 1, m, n, k, m_fast);
 }
 
 template <typename Config>
 inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
                                       const torch::Tensor &b, const torch::Tensor &scale_a,
-                                      const torch::Tensor &scale_b) {
+                                      const torch::Tensor &scale_b, int force_m_fast = -1) {
   const int m = a.size(0), k = a.size(1), n = b.size(0);
   TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
               "gemm_fp8_blockwise expects float8_e4m3fn inputs");
@@ -693,8 +724,13 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
 
   auto kern = gemm_fp8_blockwise_tn<Config>;
   ensure_smem_cap<Config>(kern);
-  dim3 grid(n / Config::kTileN, (m + Config::kTileM - 1) / Config::kTileM);
+  const int n_blocks = n / Config::kTileN;
+  const int m_blocks = (m + Config::kTileM - 1) / Config::kTileM;
+  const int m_fast = force_m_fast >= 0
+                         ? force_m_fast
+                         : prefer_m_fast(m, n, k, Config::kTileM, Config::kTileN);
+  dim3 grid(m_fast ? m_blocks : n_blocks, m_fast ? n_blocks : m_blocks);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
-      scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), m, n, k);
+      scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), m, n, k, m_fast);
 }

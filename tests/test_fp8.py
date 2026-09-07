@@ -1058,3 +1058,62 @@ def test_out_is_cuda_graph_capturable(torch_cuda, fp8_blockwise):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(buf, want), "graph replay disagrees with the eager result"
+
+
+# --------------------------------------------------------------------------------------
+# Grid rasterisation. B is re-read once per row of the CTA grid, which is free while B fits in
+# L2 -- the premise behind "rasterisation does not pay on this card" (APPENDIX_PITFALLS #1) --
+# and expensive when it does not. prefer_m_fast() swaps the axes only in the second case.
+# --------------------------------------------------------------------------------------
+
+def test_m_fast_grid_matches_reference(torch_cuda, fp8_blockwise):
+    """A shape whose B misses L2, so the launcher takes the swapped grid.
+
+    N*K here is 128 MB against a 96 MB L2. Measured 1.70x at this shape and 2.18x on lm_head
+    (bench/data/mfast_grid_ab.log); this test only gates that the swapped mapping still
+    computes the same product.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    M, N, K = 256, 16384, 8192
+    free, _ = torch.cuda.mem_get_info()
+    if free < 6 << 30:
+        pytest.skip("needs ~6 GB free for a B that misses L2")
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    out = ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    ref = _blockwise_ref(torch, a8, sa, b8, sb)
+    maxerr = (out.float() - ref).abs().max().item()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           x.float().pow(2).mean().sqrt().item(),
+                           w.float().pow(2).mean().sqrt().item())
+    assert maxerr < tol, f"swapped grid: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
+
+
+@pytest.mark.parametrize("M,N,K", [(512, 4096, 4096), (256, 2048, 2048)])
+def test_l2_resident_shapes_keep_the_default_grid(torch_cuda, fp8_blockwise, M, N, K):
+    """Shapes whose B fits in L2 must not take the swap: measured 0.91x when forced to.
+
+    Checked through the result rather than the grid, since the mapping is internal -- a wrong
+    swap would still be correct, so this pairs with the timing evidence in the bench log.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    assert N * K <= (96 << 20), "this shape is supposed to be L2-resident"
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    a8, sa = ops.quant_fp8_activation(x)
+    b8, sb = ops.quant_fp8_weight(w)
+    out = ops.matmul_fp8_blockwise(a8, b8, sa, sb)
+    ref = _blockwise_ref(torch, a8, sa, b8, sb)
+    maxerr = (out.float() - ref).abs().max().item()
+    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
+                           x.float().pow(2).mean().sqrt().item(),
+                           w.float().pow(2).mean().sqrt().item())
+    assert maxerr < tol
