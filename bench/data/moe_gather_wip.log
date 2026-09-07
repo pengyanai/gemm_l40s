@@ -1,0 +1,17 @@
+tile id 1 blockM=128: identity gather vs dense -> 32743/32768 differ
+   rows differing: 128 (first 8: [0, 1, 2, 3, 4, 5, 6, 7])
+   cols differing: 256 (first 8: [0, 1, 2, 3, 4, 5, 6, 7])
+   grouped[0,:6] = [-1.164, 0.715, 0.512, 0.418, -2.281, -0.707]
+   dense  [0,:6] = [-0.042, 0.195, 0.232, 0.232, 0.504, 0.338]
+Traceback (most recent call last):
+  File "/tmp/gemm/moe_min.py", line 23, in <module>
+    a = torch.randn((BM, K), device="cuda", dtype=torch.bfloat16)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+torch.AcceleratorError: CUDA error: invalid argument
+Search for `cudaErrorInvalidValue' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.
+CUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.
+For debugging consider passing CUDA_LAUNCH_BLOCKING=1
+Compile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.
+
+
+DONE (failed)

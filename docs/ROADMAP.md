@@ -298,3 +298,42 @@ P0-1 第二步 predication            需要支持任意 shape 时做
 ```
 
 **唯一的硬依赖是 P0-2**：不先把三处硬编码参数化，P1-1 和 P1-2 的任何改动都可能静默算错。
+
+## P4 Grouped (MoE) blockwise GEMM — 进行中，**gather 路径尚未正确**
+
+生态空白：DeepGEMM 的 masked grouped GEMM 是 Hopper 的；vLLM 把 CUTLASS blockwise 门在 sm90+，
+L40S 一律回落 Triton。这是本仓唯一"别处没有"的方向。
+
+### 已完成
+
+- `gemm_fp8_blockwise_tn` 增加编译期 `kGather` 参数：同一个 kernel 两个实例化，
+  **dense 路径代码生成不变**（121 tests 仍全过），不复制 150 行主循环。
+- `launch_gemm_fp8_moe<Config>`：契约照 vLLM fused_moe 对齐，
+  `a(T,K) / b(E,N,K) / sorted_token_ids(P) / expert_ids(P/kTileM) / out(P,N)`，
+  上游的 `moe_align_block_size` 可原样复用。**tile 由调用方的对齐块决定**（BLOCK_M == kTileM），
+  不是代价模型选的。
+- padding 由 ZFILL 自然处理：A 行为零 ⇒ 输出行**精确为零**，不需要额外掩码。已实测成立。
+
+### 未完成：gather 出来的数值是错的
+
+实测（`bench/data/moe_gather_wip.log`）：**恒等 row_map、单 block、单 expert** 下，
+grouped 与 dense 逐位比 32743/32768 不同，且 grouped 的数值系统性偏大。
+
+已排除的可能：
+
+| 假设 | 判据 | 结论 |
+|---|---|---|
+| copy 指令用法错（`Copy_Atom::with` 在 1-D 张量上派发异常） | 改写成显式 `cp.async` PTX | **排除**，两版逐位相同 |
+| 扩展没重建 | `rm -rf build_moe` 强制全量重编 | **排除**，结果不变 |
+| 路由/expert 偏移错 | 恒等 row_map + 单 expert（偏移全零） | **排除**，仍错 |
+| 谓词/ZFILL 错 | padding 行精确为零 | **排除**，写入路径本身工作正常 |
+
+两个独立实现给出同一个错误答案 ⇒ **bug 在两者共用的地址计算上**，
+而不是 copy 指令。共用的只有 `SmemLayoutA{}(make_coord(r, c, stage))` 这个偏移
+（`&sA(r,c,stage)` 与之等价）和 `Aptr + tok*k + src_tile*kTileK + lane_k*kVec` 这个源地址。
+
+### 下一步（明确）
+
+让 kernel 把 gather 后的 A tile 直接写回输出，与 host 侧期望的 tile 逐元素比——
+一次就能看出是行/块的置换还是整体偏移。用 K=kTileK（单个 k-tile）+ 第 i 行常量为 i 的
+A 模式，置换关系会直接读出来。
