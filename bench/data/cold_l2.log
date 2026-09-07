@@ -1,0 +1,28 @@
+L2 flush buffer 160 MB
+
+             shape          impl       hot      cold  cold/hot  cold vs best
+     128x3072x3072   cuBLAS bf16     31.9u     55.2u     1.73x              
+                      _scaled_mm     30.0u     43.7u     1.46x              
+                         ours PT     19.3u     32.7u     1.69x         1.33x
+                         ours BW     23.7u     36.2u     1.53x         1.21x
+
+    1024x3072x3072   cuBLAS bf16    118.8u    132.6u     1.12x              
+                      _scaled_mm     83.4u    105.6u     1.27x              
+                         ours PT     53.6u     74.8u     1.40x         1.41x
+                         ours BW     67.4u     86.6u     1.29x         1.22x
+
+    4096x3072x3072   cuBLAS bf16    310.3u    365.9u     1.18x              
+                      _scaled_mm    220.9u    261.4u     1.18x              
+                         ours PT    198.2u    232.2u     1.17x         1.13x
+                         ours BW    257.8u    287.2u     1.11x         0.91x
+
+    1024x4096x4096   cuBLAS bf16    154.6u    186.7u     1.21x              
+                      _scaled_mm    114.7u    137.9u     1.20x              
+                         ours PT     93.8u    129.8u     1.38x         1.06x
+                         ours BW    125.7u    154.5u     1.23x         0.89x
+
+    4096x4096x4096   cuBLAS bf16    558.2u    647.0u     1.16x              
+                      _scaled_mm    378.2u    419.7u     1.11x              
+                         ours PT    364.6u    413.8u     1.14x         1.01x
+                         ours BW    489.9u    531.7u     1.09x         0.79x
+
