@@ -1,0 +1,18 @@
+[gpu] NVIDIA L40S
+split = [4096, 512, 512] in three launches; merged = N=5120 in one
+
+     M |  split eager merged eager   gain |  split graph merged graph   gain |  per-step saved
+     1 |        29.1u        15.3u  1.91x |        14.1u         5.2u  2.71x |          0.43 ms
+     4 |        29.6u        15.5u  1.91x |        14.2u         5.3u  2.68x |          0.43 ms
+    16 |        29.5u        15.5u  1.90x |        14.5u         5.5u  2.66x |          0.43 ms
+    64 |        29.5u        15.8u  1.87x |        16.8u         7.3u  2.29x |          0.45 ms
+   256 |        32.9u        27.2u  1.21x |        26.0u        21.3u  1.22x |          0.22 ms
+   512 |        45.5u        52.5u  0.87x |        38.5u        44.3u  0.87x |         -0.28 ms
+
+per-projection GPU time under graph (M=64):
+  N=4096      7.98u   tile 32x64   128 CTAs / 142 SMs
+  N=512       5.41u   tile 32x64   16 CTAs / 142 SMs
+  N=512       5.19u   tile 32x64   16 CTAs / 142 SMs
+  N=5120      7.47u   tile 64x64   80 CTAs / 142 SMs   <- merged
+
+DONE

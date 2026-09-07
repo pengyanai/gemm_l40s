@@ -306,3 +306,22 @@ python3 bench/probe_extra.py                   # 形状边界（会崩，单独�
 
 最大的一类错误在 tiny M：M=16、N=4096、blockwise 旧判据选 128×128（62.5us），
 最优是 32×64（15.5us）。根因见[附录](APPENDIX_PITFALLS.md)"把占用率当吞吐倍数"。
+
+## 数据 9：QKV 合并，eager 与 CUDA graph 两种口径
+
+`bench/data/qkv_merge_graph.log`。K=2048，split=[4096,512,512] 三次发射 vs merged N=5120 一次。
+
+| M | split eager | merged eager | eager 比 | split graph | merged graph | **graph 比** |
+|---|---|---|---|---|---|---|
+| 1 | 29.1us | 15.3us | 1.91× | 14.1us | 5.2us | **2.71×** |
+| 16 | 29.5us | 15.5us | 1.90× | 14.5us | 5.5us | **2.66×** |
+| 64 | 29.5us | 15.8us | 1.87× | 16.8us | 7.3us | **2.29×** |
+| 256 | 32.9us | 27.2us | 1.21× | 26.0us | 21.3us | 1.22× |
+| 512 | 45.5us | 52.5us | 0.87× | 38.5us | 44.3us | 0.87× |
+
+**口径教训**：eager 的固定开销（~10-15us）同时加在两边，会把比值**压向 1**。
+先前据 eager 推测"上 graph 后收益会缩水"，方向正好反了——真实差距被开销盖住了。
+凡是比较两个 kernel 的效率，都要在 graph 下比。
+
+机制不是"A 少取两次"，而是 N=512 的投影只有 16 个 CTA、填不满 142 个 SM；
+详见 [L40S_OPPORTUNITIES B4](L40S_OPPORTUNITIES.md)。
