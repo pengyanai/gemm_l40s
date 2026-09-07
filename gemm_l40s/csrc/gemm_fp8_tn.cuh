@@ -42,6 +42,17 @@
 //                  per-row scale index so no out-of-range scale is dereferenced.
 //                  N and K keep their divisibility contract (N%kTileN, K%64); only M is free.
 #pragma once
+
+// Bisection switches for the grouped path. Bit 0: take the dense copy instead of the gather.
+// Bit 1: skip the A-scale row remap. Bit 2: skip the row_cache fill and the expert offsets.
+// With an identity row_map and one expert every one of these is supposed to be a no-op, so any
+// bit that changes the answer names the bug.
+#ifndef GATHER_DISABLE
+#define GATHER_DISABLE 0
+#endif
+#define GATHER_VIA_DENSE_COPY (GATHER_DISABLE & 1)
+#define GATHER_SKIP_REMAP     (GATHER_DISABLE & 2)
+#define GATHER_SKIP_PROLOGUE  (GATHER_DISABLE & 4)
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <torch/types.h>
@@ -463,11 +474,13 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   constexpr int kRowCacheLen = kGather ? Config::kTileM : 1;
   __shared__ int row_cache[kRowCacheLen];
   if constexpr (kGather) {
+    if (!GATHER_SKIP_PROLOGUE) {
     const int e = expert_ids[iy];
     Bptr = static_cast<const void *>(static_cast<const TIn *>(Bptr) + size_t(e) * n * k);
     sb += size_t(e) * size_t((n + kScaleBlk - 1) / kScaleBlk) * size_t(kb_stride);
     for (int r = idx; r < Config::kTileM; r += Config::kThreadNum) {
       row_cache[r] = row_map[iy * Config::kTileM + r];
+    }
     }
     __syncthreads();
   }
@@ -533,6 +546,13 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   // pipeline below is not duplicated.
   auto copy_a_tile = [&](int src_tile, int dst_stage) {
     if constexpr (!kGather) {
+      cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, src_tile),
+                    tAsA_copy(_, _, _, dst_stage));
+    } else if (GATHER_VIA_DENSE_COPY) {
+      // Bisection hook: with an identity row_map and iy == 0 the dense partition reads exactly
+      // the rows the gather would, so this branch is semantically equivalent there. If it fixes
+      // the numbers the bug is inside the hand-rolled copy; if it does not, the bug is in one of
+      // the other things kGather changes.
       cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, src_tile),
                     tAsA_copy(_, _, _, dst_stage));
     } else {
@@ -620,8 +640,10 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
         // rows >= m carry an exactly-zero accumulator; clamp only to keep the load in range
         int mr = get<0>(c) < m_last ? get<0>(c) : m_last;
         if constexpr (kGather) {
-          const int tok = row_cache[mr - iy * Config::kTileM];
-          mr = tok < 0 ? 0 : tok;   // padded rows carry a zero accumulator; any valid row works
+          if (!GATHER_SKIP_REMAP) {
+            const int tok = row_cache[mr - iy * Config::kTileM];
+            mr = tok < 0 ? 0 : tok;   // padded rows carry a zero accumulator; any row works
+          }
         }
         const float s = __ldg(sa_kb + mr * kb_stride) *
                         __ldg(sb_kb + (get<1>(c) / kScaleBlk) * kb_stride);

@@ -314,26 +314,47 @@ L40S 一律回落 Triton。这是本仓唯一"别处没有"的方向。
   不是代价模型选的。
 - padding 由 ZFILL 自然处理：A 行为零 ⇒ 输出行**精确为零**，不需要额外掩码。已实测成立。
 
-### 未完成：gather 出来的数值是错的
+### 未完成：grouped kernel 越界，破坏相邻显存
 
-实测（`bench/data/moe_gather_wip.log`）：**恒等 row_map、单 block、单 expert** 下，
-grouped 与 dense 逐位比 32743/32768 不同，且 grouped 的数值系统性偏大。
+**先订正一个错误归因。** 之前把一连串 `cudaErrorInvalidValue` 记成"pod 的 fp8 环境问题"，
+**这是错的——是本 kernel 自己在破坏 CUDA caching allocator。**
 
-已排除的可能：
+判据是调用顺序：
+
+| 顺序 | 先跑的 | 后跑的 |
+|---|---|---|
+| grouped → dense | grouped **正确** | dense 错 |
+| shipped → dense → grouped | 两者都正确 | grouped 输出 `std=nan`，出现 `-3.86e+30` |
+
+**谁先跑谁对，后跑的坏掉** ⇒ grouped 在越界读写。所谓"环境坑"是它的下游症状。
+（`torch.zeros`/`torch.cat` 对 float8 未实现是真的，与此无关。）
+
+同时确认：**探针的 dense 参照本身是对的**（`shipped vs probe-dense` 0/32768 不同）——
+这件事我一路当参照用却从没验过，是这轮才补上的。
+
+### 已经排除的（每条都由实验而非推理排除）
 
 | 假设 | 判据 | 结论 |
 |---|---|---|
-| copy 指令用法错（`Copy_Atom::with` 在 1-D 张量上派发异常） | 改写成显式 `cp.async` PTX | **排除**，两版逐位相同 |
-| 扩展没重建 | `rm -rf build_moe` 强制全量重编 | **排除**，结果不变 |
-| 路由/expert 偏移错 | 恒等 row_map + 单 expert（偏移全零） | **排除**，仍错 |
-| 谓词/ZFILL 错 | padding 行精确为零 | **排除**，写入路径本身工作正常 |
+| copy 指令用法错 | 改写成显式 `cp.async` PTX | 排除，逐位相同 |
+| 手写 gather 的地址算错 | `GATHER_DISABLE=1` 改调 dense 的 `copy_if` | **排除**，仍错 |
+| A-scale 行 remap 错 | `GATHER_DISABLE=3` 再关掉 remap | 排除，仍错 |
+| row_cache / expert 偏移错 | `GATHER_DISABLE=7` 三项全关 | **排除**，仍错 |
+| 流水线 / stage 轮转 | K=128（ntile=1，无轮转） | **排除**，单 tile 已错 |
+| 扩展没重建 | `rm -rf` 全量重编 | 排除 |
 
-两个独立实现给出同一个错误答案 ⇒ **bug 在两者共用的地址计算上**，
-而不是 copy 指令。共用的只有 `SmemLayoutA{}(make_coord(r, c, stage))` 这个偏移
-（`&sA(r,c,stage)` 与之等价）和 `Aptr + tok*k + src_tile*kTileK + lane_k*kVec` 这个源地址。
+`GATHER_DISABLE=7` 时 kernel 体与 dense 等价却仍然出错，所以**问题在 kernel 体之外**：
+`launch_gemm_fp8_moe` 的参数、网格，或 `<Config,true>` 这个实例化本身。
 
-### 下一步（明确）
+### 下一步
 
-让 kernel 把 gather 后的 A tile 直接写回输出，与 host 侧期望的 tile 逐元素比——
-一次就能看出是行/块的置换还是整体偏移。用 K=kTileK（单个 k-tile）+ 第 i 行常量为 i 的
-A 模式，置换关系会直接读出来。
+1. 护栏张量：在 `d` 前后各放一块常量缓冲，跑完检查是否被改写——直接确认越界方向与范围
+2. 若护栏被破 → 逐个收窄：`m` 传的是 `p`（padded 行数）而 `A` 的真实行数是 `T`，
+   dense copy 分支在 `kGather` 下仍会按 `make_shape(m, k)` 去读 A，**P > T 时必然越界读**。
+   最小测试里 P = T = 128 掩盖了这一点，但 `GATHER_DISABLE` 各档都失败说明还有别的
+3. 修好后按四级阶梯建测试：恒等映射逐位相等 → 随机置换逐位相等 → 多 expert + padding →
+   性能对比两 kernel 基线（`index_select` + dense GEMM）
+
+### ⚠️ 集群访问
+
+`remote-cli` 凭证已过期，需要 `remote-cli auth login` 后才能继续。
