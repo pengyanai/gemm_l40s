@@ -617,6 +617,18 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   }
 }
 
+// Raising the dynamic-smem cap is a per-kernel property, but cudaFuncSetAttribute is a real
+// driver call -- doing it per launch costs more than the kernel itself at small M (measured:
+// ops.matmul_fp8 was 6-96% slower than a direct binding call). Do it once per instantiation.
+template <typename Config, typename Kern>
+inline void ensure_smem_cap(Kern kern) {
+  static const bool once = [&] {
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+    return true;
+  }();
+  (void)once;
+}
+
 // Host-side launch helper shared by the shipped entry point and bench/variants_fp8.cu.
 template <typename Config>
 inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torch::Tensor &b,
@@ -641,7 +653,7 @@ inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torc
               "output must be a contiguous bf16 (M,N) tensor");
 
   auto kern = gemm_fp8_tn<Config>;
-  cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+  ensure_smem_cap<Config>(kern);
   dim3 grid(n / Config::kTileN, (m + Config::kTileM - 1) / Config::kTileM);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
@@ -674,7 +686,7 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
               "output must be a contiguous bf16 (M,N) tensor");
 
   auto kern = gemm_fp8_blockwise_tn<Config>;
-  cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+  ensure_smem_cap<Config>(kern);
   dim3 grid(n / Config::kTileN, (m + Config::kTileM - 1) / Config::kTileM);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),

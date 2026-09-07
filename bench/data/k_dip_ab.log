@@ -1,0 +1,10 @@
+      K  ours(us)  rival(us)   ratio          95% CI  abs spread  ratio spread
+   4096     78.3u      89.5u  1.142x  [1.137, 1.145]       6.4%         6.3%
+   6144     98.7u     116.6u  1.168x  [1.165, 1.172]      15.8%        13.3%
+   8192    134.9u     151.6u  1.131x  [1.128, 1.133]      12.4%         6.7%
+  12288    189.7u     227.1u  1.197x  [1.196, 1.199]      10.1%         4.9%
+
+verdict: is K=8192 below BOTH neighbours with non-overlapping CIs?
+  K=6144 1.168 [1.165,1.172]  vs  K=8192 1.131 [1.128,1.133]  -> separated
+  K=12288 1.197 [1.196,1.199] vs  K=8192 1.131 [1.128,1.133]  -> separated
+  => dip is REAL (shape property)

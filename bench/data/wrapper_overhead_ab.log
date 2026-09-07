@@ -1,0 +1,7 @@
+clock warmed
+     M    python   binding  overhead
+     8     19.5u     18.1u      8.0%
+   128     19.7u     18.5u      6.8%
+   512     33.4u     32.1u      4.1%
+  1024     57.0u     55.9u      2.1%
+  4096    207.6u    208.3u     -0.3%

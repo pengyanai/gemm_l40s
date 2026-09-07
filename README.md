@@ -135,6 +135,10 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
 | [docs/POSITIONING.md](docs/POSITIONING.md) | 对比 NVIDIA 栈的优势区与不适用区 |
 | [docs/APPENDIX_PITFALLS.md](docs/APPENDIX_PITFALLS.md) | 附录：负结果与避坑速查（一行一条） |
 | [bench/README.md](bench/README.md) | 变体 benchmark 工具 |
+| [docs/LADDERS.md](docs/LADDERS.md) | 六个阶梯（M/N/K/dtype/promotion/tile），同轮测量、可横向比较 |
+| [docs/OPTIMIZATION_RATIONALE.md](docs/OPTIMIZATION_RATIONALE.md) | 每项优化为什么成立的推理链，含测量卫生 |
+| [docs/L40S_OPPORTUNITIES.md](docs/L40S_OPPORTUNITIES.md) | sm_89 未挖掘点：仿 sm90 结构性优化、算子融合、L40S 独有资源 |
+| [docs/APPENDIX_PITFALLS.md](docs/APPENDIX_PITFALLS.md) | 避坑速查，一行一条 |
 | [tests/README.md](tests/README.md) | 正确性 gates 与推导出来的精度预算 |
 
 ## 已知改进方向

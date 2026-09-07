@@ -1,0 +1,165 @@
+[gpu] NVIDIA L40S  SMs=142  L2=96MB  torch=2.11.0+cu129
+[start] clock 210 MHz, 34 C, 38 W
+[anchor shape] 1024x3072x3072 fp8 per-tensor
+[build] ladder tile module 218s
+[build] variants_fp8.cu 238s
+[build] variants3.cu 246s
+[warmup] clock settled at 1965 MHz, 49 C after 2s
+
+====================================================================================================
+LADDER 1 -- M sweep (N=K=3072)   [clock 2115 MHz, 47 C, 310 W]
+tile/CTA/waves come from the shipped picker; GB/s uses the cold-traffic model
+====================================================================================================
+[anchor 1024x3072x3072 fp8 pt] 58.8us  329 TF
+
+     M     tile    CTA   waves |  cuBLASbf16  _scaled_mm   ours PT   ours BW |  PT GB/s  vs best
+     1    64x64     48    0.34 |       21.1u       40.1u     23.2u     21.7u |      408    0.91x
+     2    64x64     48    0.34 |       25.4u       39.9u     23.3u     21.7u |      406    1.09x
+     4    64x64     48    0.34 |       25.5u       39.8u     23.3u     21.6u |      406    1.09x
+     8    64x64     48    0.34 |       25.9u       40.1u     23.3u     21.7u |      408    1.11x
+    16    64x64     48    0.34 |       26.8u       40.0u     23.2u     21.7u |      413    1.15x
+    32    64x64     48    0.34 |       28.2u       39.9u     23.4u     22.0u |      416    1.21x
+    64    64x64     48    0.34 |       34.0u       40.7u     23.4u     22.5u |      428    1.45x
+   128    64x64     96    0.68 |       30.4u       41.0u     23.3u     23.4u |      456    1.30x
+   256   64x128     96    0.68 |       37.9u       45.7u     28.6u     30.0u |      412    1.32x
+   512   64x192    128    0.90 |       60.9u       57.9u     39.5u     43.2u |      358    1.47x
+  1024  128x192    128    0.90 |      168.8u       95.4u     59.6u     67.1u |      317    1.60x
+  2048  128x192    256    1.80 |      212.6u      129.2u    105.3u    129.2u |      269    1.23x
+  4096  128x192    512    3.61 |      330.3u      240.6u    215.5u    264.5u |      219    1.12x
+  8192  128x192   1024    7.21 |      742.0u      449.3u    441.3u    542.7u |      192    1.02x
+[end LADDER 1] clock 2115 -> 1905 MHz (9.9%), 48 C, 282 W  <<< DRIFT >5%
+
+====================================================================================================
+LADDER 2 -- N sweep (M=1024, K=3072)   [clock 2205 MHz, 46 C, 282 W]
+family = widest tile N divides; the picker prefers 192 > 128 > 64
+====================================================================================================
+[anchor 1024x3072x3072 fp8 pt] 60.2us  321 TF
+
+      N   family     tile   waves |  cuBLASbf16  _scaled_mm   ours PT |   TFLOPS  vs best
+   1024    N%128   64x128    0.90 |       44.8u       48.9u     31.1u |      207    1.44x
+   1536    N%192   64x192    0.90 |       57.9u       57.3u     37.2u |      259    1.54x
+   2048    N%128  128x128    0.90 |       70.3u       63.3u     41.6u |      310    1.52x
+   3072    N%192  128x192    0.90 |      121.6u       96.7u     60.4u |      320    1.60x
+   4096    N%128  128x128    1.80 |      118.8u      105.8u     82.0u |      314    1.29x
+   5120    N%128   64x128    4.51 |      193.5u      145.0u    127.7u |      252    1.14x
+   6144    N%192  128x192    1.80 |      232.8u      134.6u    109.6u |      353    1.23x
+   8192    N%128  128x128    3.61 |      227.5u      173.3u    152.6u |      338    1.14x
+  12288    N%192  128x192    3.61 |      376.7u      249.3u    217.0u |      356    1.15x
+[end LADDER 2] clock 2205 -> 2130 MHz (3.4%), 48 C, 301 W
+
+====================================================================================================
+LADDER 3 -- K sweep (M=1024, N=3072)   [clock 2130 MHz, 46 C, 301 W]
+AI = FLOP per byte of cold traffic; the K loop is where arithmetic intensity grows
+====================================================================================================
+[anchor 1024x3072x3072 fp8 pt] 63.5us  304 TF
+
+      K  AI(fp8) |  cuBLASbf16  _scaled_mm   ours PT   ours BW |   TFLOPS    GB/s  vs best
+    512      384 |       33.0u       45.4u     23.6u     21.2u |      136     355    1.40x
+   1024      614 |       50.7u       49.7u     29.5u     29.5u |      218     355    1.69x
+   2048      878 |       73.7u       70.7u     42.4u     48.7u |      304     346    1.67x
+   3072     1024 |      120.1u       95.2u     58.7u     68.2u |      330     322    1.62x
+   4096     1117 |      149.6u      122.1u     77.7u     93.9u |      332     297    1.57x
+   6144     1229 |      194.8u      160.5u    103.7u    130.0u |      373     303    1.55x
+   8192     1293 |      240.6u      199.1u    138.3u    178.0u |      373     288    1.44x
+  12288     1365 |      386.7u      291.2u    196.5u    263.1u |      393     288    1.48x
+[end LADDER 3] clock 2130 -> 2115 MHz (0.7%), 49 C, 285 W
+
+====================================================================================================
+LADDER 4 -- dtype (4096x3072x3072)   [clock 2310 MHz, 47 C, 285 W]
+maxerr is vs an fp32 reference on that path's own (already-cast) inputs
+====================================================================================================
+[anchor 1024x3072x3072 fp8 pt] 62.3us  310 TF
+
+                      path        us   TFLOPS     maxerr  note
+      cuBLAS fp16 (f32acc)    327.9u      236   9.89e-04  torch default
+      cuBLAS bf16 (f32acc)    326.8u      237   7.82e-03  torch default
+        ours fp16 (f16acc)    344.9u      224   2.12e-02  shipped gemm_tn
+        ours bf16 (f32acc)    353.2u      219   7.82e-03  bf16 128x128x32 s3  4warp
+     ours fp16 (f16acc, v)    351.1u      220   2.12e-02  fp16 128x192x32 s3  4warp*
+       _scaled_mm fp8 (pt)    246.1u      314   7.97e-03  CUTLASS
+     ours fp8 (per-tensor)    215.4u      359   7.96e-03  shipped
+      ours fp8 (blockwise)    259.1u      298   7.97e-03  1x128 act / 128x128 wgt
+[end LADDER 4] clock 2310 -> 2145 MHz (7.1%), 48 C, 287 W  <<< DRIFT >5%
+
+====================================================================================================
+LADDER 5 -- accumulator promotion   [clock 2325 MHz, 46 C, 287 W]
+delta = max |ours - _scaled_mm| elementwise; CUTLASS promotes every 128 K
+====================================================================================================
+[anchor 1024x3072x3072 fp8 pt] 61.8us  313 TF
+
+  1024x3072x3072   (_scaled_mm 96.5us)
+     promotion   regs    lmem  accregs |        us   TFLOPS     maxerr     vs smm
+           raw    188      0B       96 |     52.0u      371   7.33e-02   9.62e-02
+      P2 (64K)    250      0B      192 |     49.3u      392   3.01e-02   5.99e-02
+     P4 (128K)    255     48B      192 |     59.7u      324   3.03e-02   5.99e-02
+      per-atom    194      0B      100 |     56.0u      345   2.95e-02   5.99e-02
+
+  4096x4096x4096   (_scaled_mm 387.1us)
+     promotion   regs    lmem  accregs |        us   TFLOPS     maxerr     vs smm
+[end LADDER 5] clock 2325 -> 2025 MHz (12.9%), 48 C, 293 W  <<< DRIFT >5%
+
+====================================================================================================
+LADDER 6 -- forced tile sweep (dispatcher acceptance)   [clock 2325 MHz, 44 C, 270 W]
+'picked' is the replica of the shipped picker; 'best' is measured. loss = picked/best - 1
+====================================================================================================
+[anchor 1024x3072x3072 fp8 pt] 59.6us  324 TF
+
+  8x3072x3072   picker -> 64x64
+       tile     CTA   waves   regs    lmem |        us   TFLOPS        
+    128x192      16    0.11    250      0B |     39.1u        4
+    128x128      24    0.17    208      0B |     27.8u        5
+     64x192      16    0.11    166      0B |     24.7u        6
+     64x128      24    0.17    128      0B |     18.7u        8
+      64x64      48    0.34    126      0B |     14.0u       11  <-- picked
+      32x64      48    0.17     72      0B |     14.1u       11
+  shipped dispatch 23.3us | picked 64x64 14.0us | best 64x64 14.0us | loss +0.0%  OPTIMAL
+
+  128x3072x3072   picker -> 64x64
+       tile     CTA   waves   regs    lmem |        us   TFLOPS        
+    128x192      16    0.11    250      0B |     39.5u       61
+    128x128      24    0.17    208      0B |     28.3u       85
+     64x192      32    0.23    166      0B |     25.4u       95
+     64x128      48    0.34    128      0B |     19.4u      124
+      64x64      96    0.68    126      0B |     15.9u      152  <-- picked
+      32x64     192    0.68     72      0B |     19.6u      124
+  shipped dispatch 31.2us | picked 64x64 15.9us | best 64x64 15.9us | loss +0.0%  OPTIMAL
+
+  512x3072x3072   picker -> 64x192
+       tile     CTA   waves   regs    lmem |        us   TFLOPS        
+    128x192      64    0.45    250      0B |     40.3u      240
+    128x128      96    0.68    208      0B |     30.4u      318
+     64x192     128    0.90    166      0B |     30.7u      315  <-- picked
+     64x128     192    1.35    128      0B |     39.6u      244
+      64x64     384    2.70    126      0B |     41.7u      232
+      32x64     768    2.70     72      0B |     55.8u      173
+  shipped dispatch 39.6us | picked 64x192 30.7us | best 128x128 30.4us | loss +1.1%  OPTIMAL
+
+  4096x3072x3072   picker -> 128x192
+       tile     CTA   waves   regs    lmem |        us   TFLOPS        
+    128x192     512    3.61    250      0B |    179.1u      432  <-- picked
+    128x128     768    5.41    208      0B |    192.3u      402
+     64x192    1024    7.21    166      0B |    238.2u      325
+     64x128    1536   10.82    128      0B |    245.9u      314
+      64x64    3072   21.63    126      0B |    293.5u      263
+      32x64    6144   21.63     72      0B |    396.2u      195
+  shipped dispatch 220.0us | picked 128x192 179.1us | best 128x192 179.1us | loss +0.0%  OPTIMAL
+
+  1024x4096x4096   picker -> 128x128
+       tile     CTA   waves   regs    lmem |        us   TFLOPS        
+    128x192       -       -    250      0B | n/a (N not divisible)
+    128x128     256    1.80    208      0B |    100.1u      343  <-- picked
+     64x192       -       -    166      0B | n/a (N not divisible)
+     64x128     512    3.61    128      0B |    122.9u      280
+      64x64    1024    7.21    126      0B |    145.0u      237
+      32x64    2048    7.21     72      0B |    185.4u      185
+  shipped dispatch 106.0us | picked 128x128 100.1us | best 128x128 100.1us | loss +0.0%  OPTIMAL
+
+               shape    picked      best     loss  verdict
+         8x3072x3072     64x64     64x64    +0.0%  OPTIMAL
+       128x3072x3072     64x64     64x64    +0.0%  OPTIMAL
+       512x3072x3072    64x192   128x128    +1.1%  OPTIMAL
+      4096x3072x3072   128x192   128x192    +0.0%  OPTIMAL
+      1024x4096x4096   128x128   128x128    +0.0%  OPTIMAL
+[end LADDER 6] clock 2325 -> 2175 MHz (6.5%), 48 C, 292 W  <<< DRIFT >5%
+
+[end] clock 2340 MHz, 46 C, 292 W

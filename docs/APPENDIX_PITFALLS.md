@@ -30,3 +30,8 @@
 | 把 HBM roofline 当小 M 的目标 | B 常驻 96MB L2（fp8 9.4-16.8MB），cuBLAS 实测 1110 GB/s 已超 864 HBM 规格 | 小 M 的约束是内存级并行度不是 HBM；判据用 wave 数不用 roofline | `smallm_baseline.log` |
 | 用单点结论推广跨 K 的强弱 | vLLM Triton 在 M≤256 赢我们只在 K=6144 成立，K=3072/4096 下它全区间垫底 | 对手强弱要按 (M,N,K) 三维看，别只按 M | `blockwise_ab.log` vs `smallm_baseline.log` |
 | compute-sanitizer 在本容器不可用 | pip 装的 12.9.79 与驱动 535.230.02（CUDA 12.2 代）不兼容，对平凡 CUDA 程序也报 "terminated before first instrumented API call" | 别当它是 kernel 的问题；写侧越界改用 out= 参数的确定性 canary（见 ROADMAP） | 平凡程序复现 |
+| 每次 launch 调 `cudaFuncSetAttribute` | 它是真正的驱动调用，小 M 下 kernel 本体才 ~14us，开销完全可见（实测端到端 +96%） | 提升 smem 上限是 per-kernel 属性，用函数内 `static` 做成一次性 | `wrap.log`：修复后 +96% → +6.8% |
+| 从 GPU 冷态起测阶梯 | 空闲时钟 210 MHz，扫描过程中爬到 1965 MHz——小 M 在低频测、大 M 在高频测，表内部不可比 | 测量前先跑满负载预热到时钟稳定，并在文档标注跨梯子只比比值 | `LADDERS.md` 口径节 |
+| `os.environ.setdefault` 设 `TORCH_CUDA_ARCH_LIST` | 它只看 key 是否存在、不看值是否为空；pod 里该变量是空值 → 未被覆盖 → nvcc 为 7 个架构各编一遍 | 无条件赋值；单模块编译 1116s → 218s | 实测 5.1× |
+| 梯子的第一个测点 | 从相对冷的状态起测，K=512 两轮给出 1.40× 与 0.93×（`_scaled_mm` 45.4→66.1us） | 预热覆盖到第一个真实测点，或首位插一个丢弃的哑测点 | `ladders.log` vs `ladders_mnk_fixed.log` |
+| 用「重跑」代替「对照」 | 重复只能测噪声，解耦不了混淆变量：顺序梯子里「K 更大」与「跑得更靠后」完全混淆 | 配对测量（同迭代内紧邻计时）让共模时钟在比值中抵消 + bootstrap CI + 事先定死判据 | `k_dip_ab.log` |
