@@ -864,3 +864,55 @@ def test_tile_ladder_agrees_across_sizes(torch_cuda, matmul_fp8, fp8_variants, M
     assert d < tol, (
         f"M={M}: dispatched tile disagrees with the 128x192 reference by {d:.3e} "
         f"(budget {tol:.3e})")
+
+
+# --------------------------------------------------------------------------------------
+# Dispatch table. The picked tile is a deterministic function of (M, N) and each candidate's
+# occupancy, so it is asserted directly -- inferring it from timings does not survive the
+# 4-15% clock drift between benchmark rounds (docs/APPENDIX_PITFALLS.md).
+# --------------------------------------------------------------------------------------
+
+# (M, N) -> (kTileM, kTileN, kTileK, kStage), measured optima in bench/data/blockwise_*.log
+BLOCKWISE_DISPATCH = [
+    (64, 4096, (32, 64, 128, 4)),
+    (128, 4096, (32, 64, 128, 4)),
+    (256, 4096, (64, 128, 128, 3)),
+    (512, 4096, (128, 128, 128, 2)),
+    (4096, 4096, (128, 128, 128, 2)),
+    (256, 3072, (64, 128, 128, 3)),
+    (512, 3072, (64, 192, 128, 3)),
+    # N=3072 at M=1024 is the one shape where kTileK=64 still wins: the 192-wide tile lands on
+    # 0.90 waves, and at kTileK=128 it cannot hold 3 stages (120KB > the 99KB cap) and spills.
+    (1024, 3072, (128, 192, 64, 3)),
+]
+
+
+@pytest.mark.parametrize("M,N,want", BLOCKWISE_DISPATCH)
+def test_blockwise_dispatch_picks_measured_optimum(fp8_blockwise, M, N, want):
+    _, tm, tn, tk, st = fp8_blockwise.fp8_tile_choice(M, N, blockwise=True)
+    assert (tm, tn, tk, st) == want, (
+        f"blockwise dispatch for M={M}, N={N} changed: got {tm}x{tn} kTileK={tk} s{st}, "
+        f"expected {want[0]}x{want[1]} kTileK={want[2]} s{want[3]}")
+
+
+@pytest.mark.parametrize("M,N", [(64, 4096), (256, 4096), (4096, 4096), (1024, 3072)])
+def test_per_tensor_dispatch_stays_on_ktilek_64(fp8_blockwise, M, N):
+    """Per-tensor promotion carries no scale loads, so kTileK=128 buys it nothing.
+
+    Measured: turning promotion off entirely costs 369.5 -> 368.3us at 4096x4096x4096, i.e.
+    nothing (bench/data/pertensor_ktilek128.log). The k64 table stays.
+    """
+    _, _, _, tk, _ = fp8_blockwise.fp8_tile_choice(M, N, blockwise=False)
+    assert tk == 64, f"per-tensor dispatch for M={M}, N={N} moved to kTileK={tk}"
+
+
+def test_blockwise_ktilek_divides_the_scale_block(fp8_blockwise):
+    """Promotion has to land on a scale-block boundary, which the kernel static_asserts.
+
+    Every reachable blockwise tile must therefore have kTileK dividing 128; a tile that does
+    not would silently apply one k-group's scale to another's partial sum.
+    """
+    for M in (32, 64, 128, 256, 512, 1024, 4096, 8192):
+        for N in (3072, 4096):
+            _, _, _, tk, _ = fp8_blockwise.fp8_tile_choice(M, N, blockwise=True)
+            assert 128 % tk == 0, f"M={M}, N={N}: kTileK={tk} does not divide the 128-K scale block"

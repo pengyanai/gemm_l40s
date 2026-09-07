@@ -1,11 +1,14 @@
 #include <torch/extension.h>
 
+#include <vector>
+
 torch::Tensor forward(torch::Tensor a, torch::Tensor b);
 torch::Tensor forward_bias(torch::Tensor a, torch::Tensor b, torch::Tensor bias);
 torch::Tensor forward_fp8(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
                           torch::Tensor scale_b);
 torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
                                     torch::Tensor scale_b);
+std::vector<int64_t> fp8_tile_choice(int64_t m, int64_t n, bool blockwise);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("forward", torch::wrap_pybind_function(forward), "fp16 GEMM, fp16 accumulate");
@@ -14,4 +17,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "e4m3 GEMM, fp32 accumulate, scaled, bf16 out");
   m.def("forward_fp8_blockwise", torch::wrap_pybind_function(forward_fp8_blockwise),
         "e4m3 GEMM, 1x128 activation + 128x128 weight block scales, bf16 out");
+  m.def("fp8_tile_choice", torch::wrap_pybind_function(fp8_tile_choice),
+        "dispatch introspection: {id, kTileM, kTileN, kTileK, kStage} for (M, N, blockwise)");
 }

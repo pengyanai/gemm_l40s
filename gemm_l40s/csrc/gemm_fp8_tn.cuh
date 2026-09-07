@@ -70,9 +70,15 @@ struct GemmConfig {
   static constexpr int kPromoteSteps = kPromoteSteps_;
   static_assert(kPromoteSteps >= -1, "kPromoteSteps: -1 (per-atom), 0 (off) or a positive interval");
   static_assert(kStage >= 2, "pipeline needs at least 2 stages");
-  static_assert(kTileK == 64, "smem swizzle below is derived for 64-byte rows (kTileK=64 e4m3)");
+  static_assert(kTileK == 64 || kTileK == 128,
+                "smem swizzle below is derived for 64- or 128-byte rows (e4m3)");
 
-  // 8 rows x 64 bytes, 16B chunks XOR'd across rows -> ldmatrix reads 8 distinct 16B groups
+  // Swizzle<3,4,3> keeps the low 4 bits (16B chunk) and XORs bits [7,10) into bits [4,7), i.e.
+  // 8 patterns over 16B chunks -> ldmatrix reads 8 distinct 16B groups.
+  //   kTileK=128: a row is exactly 8 chunks, so bits [4,7) are the chunk and [7,10) the row.
+  //   kTileK=64:  a row is 4 chunks, so the swizzle spans two rows (the low row bit joins the
+  //               chunk field). Both are valid XOR swizzles; correctness is gated by the fp32
+  //               reference in bench/bw_tiles.py, not by this reasoning.
   using SmemLayoutAtom = decltype(composition(
       Swizzle<3, 4, 3>{},
       make_layout(make_shape(Int<8>{}, Int<kTileK>{}), make_stride(Int<kTileK>{}, Int<1>{}))));

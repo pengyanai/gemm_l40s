@@ -162,7 +162,7 @@ sm_89 的 FP8 tensor core **不是全精度 fp32 累加**：实测每步 mma 对
 
 解法唯一：**mma 写进清零的 scratch，定期用普通 FADD 加进真正的 fp32 累加器**。
 
-### 成本全在寄存器（这是本节的核心结论）
+### 成本在寄存器（per-tensor 路径的结论）
 
 promotion 要多持一份累加器 → 定律 2 要按 **2 × acc/thread** 算。实测（128×192 8 warp）：
 
@@ -191,8 +191,36 @@ float s = sa[m·KB + kb] * sb[(n/128)·KB + kb];
 tCrD(i) = fmaf(tCrAcc(i), s, tCrD(i));
 ```
 
-代价是每次 promotion 每线程 96×(2 LDG + FMUL)，实测 +26-40%（随 N 增大，
-因为 N 越大跨越的 scale 块越多、load 越分散）。
+### 代价的真实位置，以及把它减半的那个参数
+
+代价是每次 promotion 每线程 96×(2 LDG + FMUL)。它有多大、大在哪，由一组对照钉死：
+
+| 对照 | 4096×4096×4096 | 说明 |
+|---|---|---|
+| per-tensor，promotion 每 k-tile | 369.5us | |
+| per-tensor，**promotion 完全关掉** | 368.3us | 差值 ≈ 0 |
+| blockwise，promotion 每 k-tile（kTileK=64） | 481.4us | vs per-tensor **+28%** |
+| blockwise，**kTileK=128** | 409.6us | +8% |
+
+per-tensor 关掉 promotion 一分钱都省不下来 ⇒ **开销不在 promotion 的 FADD/clear，全在
+blockwise 多出来的那两次 `__ldg`**。数量级也对得上：每 k-tile 每线程 ~384 条标量指令，
+对每 warp 48 条 MMA 指令。
+
+减半的办法不在几何而在 `kTileK`。scale 块是 128-K，而 `kTileK=64` 意味着**一个 scale 块内
+promotion 跑两次、两次用同一个 scale**——由 `(p1+p2)·s = p1·s + p2·s`，第二次是纯冗余。
+`kTileK=128` 配 `kPromoteSteps=4` 让一个 k-tile 恰好等于一个 scale 块，load 数量减半：
+
+- blockwise 全 M 区间 **1.11-1.42×**（`bench/data/blockwise_*_ktilek128.log`）
+- 累加深度 64→128 K，相对误差 1.41e-3 → **1.42e-3**（fp8 量化主导，累加深度不是瓶颈）
+- 寄存器不变：`kTileK` 不进 `kAccPerThread`
+
+注意与上表 P4 那一行的区别：那次 P4 是**在 kTileK=64 下**做的，scratch 的生命期跨了两个
+k-tile，所以 spill 40 B、反而更慢；kTileK=128 的 P4 下一个 k-tile 又只对应一次 promotion，
+生命期回到 tile 内，实测 254 regs / 0 B。**同一个 kPromoteSteps 值，成败取决于它是否与
+k-tile 边界对齐。**
+
+per-tensor 不跟这个改动：它的 promotion 没有 scale load（上表第 1-2 行），kTileK=128 在
+M<4096 是持平或倒退。两条路因此有各自的 tile 表。
 
 ---
 

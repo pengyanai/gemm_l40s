@@ -30,6 +30,7 @@
 //     #undef _TT_KERNEL
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -61,21 +62,19 @@ inline std::vector<int64_t> base_attrs(Kern kern) {
 }  // namespace tiletable
 
 // names(): the row's name column, in table order.
-#define TILE_TABLE_NAMES(TABLE, FN)                        \
-  std::vector<std::string> FN() {                          \
-    std::vector<std::string> r;                            \
-    _TT_NAME_ROWS(TABLE)                                   \
-    return r;                                              \
+#define TILE_TABLE_NAMES(TABLE, FN)                                            \
+  std::vector<std::string> FN() {                                              \
+    std::vector<std::string> r;                                                \
+    TABLE(_TT_NAME_ROW)                                                        \
+    return r;                                                                  \
   }
-#define _TT_NAME_ROWS(TABLE)                               \
-  TABLE(_TT_NAME_ROW)
 #define _TT_NAME_ROW(id, name, ...) r.push_back(name);
 
 // attrs(id): base_attrs for the row's Config against _TT_KERNEL<Config>.
 //
 // The kernel is a template *name*, which a macro parameter cannot carry through a nested
 // expansion, so the caller sets _TT_KERNEL immediately before this macro and #undefs it after.
-#define TILE_TABLE_ATTRS(TABLE, FN)                                    \
+#define TILE_TABLE_ATTRS(TABLE, FN)                                            \
   std::vector<int64_t> FN(int64_t v) {                                         \
     switch (v) {                                                               \
       TABLE(_TT_ATTR_ROW)                                                      \

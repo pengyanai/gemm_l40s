@@ -26,7 +26,10 @@ os.makedirs(_BUILD, exist_ok=True)
 # sm_89: the FP8 path uses SM89_16x8x32 tensor-core atoms, which cute only enables for
 # __CUDA_ARCH__ >= 890. The fp16 path runs on 8.x generally; on L40S 8.0 vs 8.9 codegen
 # measured identical (docs/BENCHMARK.md), so nothing is lost by targeting the real device.
-os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.9")
+# setdefault is wrong here: it only checks whether the key exists, not whether it holds a
+# value, and the variable is present-but-empty in some containers -- which leaves it empty and
+# makes nvcc build every architecture it knows (measured 1116s vs 218s for one module).
+os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("GEMM_ARCH") or "8.9"
 
 gemm_l40s = load(
     name="gemm_l40s",
@@ -125,3 +128,12 @@ def quant_fp8_weight(w):
     scale = amax / _E4M3_MAX
     q = (blk / scale[:, None, :, None]).to(torch.float8_e4m3fn).reshape(n, k)
     return q, scale.contiguous()
+
+
+def fp8_tile_choice(m, n, blockwise=False):
+    """Tile the fp8 dispatcher would pick for (M, N): (id, kTileM, kTileN, kTileK, kStage).
+
+    Dispatch is a deterministic function of (M, N) and the occupancy of each candidate, so it
+    can be asserted directly; timing-based inference is swamped by run-to-run clock drift.
+    """
+    return tuple(gemm_l40s.fp8_tile_choice(int(m), int(n), bool(blockwise)))

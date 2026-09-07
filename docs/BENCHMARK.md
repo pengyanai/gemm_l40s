@@ -252,8 +252,11 @@ vLLM 0.27.1 的 Triton kernel 逐字节抽取独立运行（保留其 tuned-conf
 
 - 出货路径比裸变体慢 4-9%，是 Python 分发与 launch 开销，非 kernel 差异。
 - M=128 落后同样是占用不足（定律 1）：N=4096 时 128×128 只有 32×1=32 CTA / 142 SM。
-- blockwise 在 N=4096 的开销升到 **+32-40%**（N=3072 是 +26-29%）：4096 跨 32 个 scale 块，
-  每次 promotion 的 scale load 更分散。
+- blockwise 相对 per-tensor 的开销**已由 `kTileK=128` 从 +31% 降到 +11%**（同轮配对，
+  4096×4096×4096：per-tensor 368.3us，blockwise kTileK=64 481.4us，kTileK=128 409.6us）。
+  scale 块是 128-K，kTileK=64 会在一块内 promotion 两次且用同一个 scale，第二次是冗余；
+  见 [DESIGN_RULES 定律 4](DESIGN_RULES.md)。分发表全 M 区间 1.11-1.42×，
+  `bench/data/blockwise_occupancy_ktilek128.log`。
 
 > **口径提醒**：本轮绝对延迟整体比早前几轮慢约 15%（回归点 1024×3072×3072 的 `_scaled_mm`
 > 96.6us vs 早前 79.6us，疑为频率/热状态差异），但**同轮内比值稳定**

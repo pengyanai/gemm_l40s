@@ -248,6 +248,29 @@ promote residue after the loop
 **定律 2 在 FP8 下要按两份累加器算**：`2 × kTileM × kTileN / kThreadNum ≤ ~192`。
 128×192 8 warp 刚好卡在线内；128×256 / 256×128 8 warp（2×128=256）必溢出，实测慢 15-30%。
 
+### promotion 间隔必须落在 k-tile 边界上（blockwise 由 static_assert 强制）
+
+上表里"每 4 步（128 K）"那行 spill 40 B、比每 2 步慢 18%，容易被读成"P4 不可用"。
+真正的原因是它在 `kTileK=64` 下做——一次 promotion 跨越两个 k-tile，scratch 的生命期
+被拉长，编译器分配不下来。把 `kTileK` 一起提到 128，一个 k-tile 重新等于一次 promotion：
+
+| 配置 | regs | lmem | blockwise 4096³ |
+|---|---|---|---|
+| kTileK=64, P2（每 k-tile promotion 一次） | 242 | 0 | 481.4us |
+| kTileK=64, P4（跨两个 k-tile） | 255 | 40 B | 更慢，不用 |
+| **kTileK=128, P4（仍是每 k-tile 一次）** | **254** | **0** | **409.6us** |
+
+对 blockwise 这一步还额外划算：scale 块本来就是 128-K，`kTileK=64` 等于在一个 scale 块内
+用同一个 scale 做两次 promotion，第二次纯属冗余（分配律）。故 blockwise 的表整体走
+`kTileK=128`（`kPromoteSteps = kTileK/32 = 4`，正是 `static_assert` 要求的关系），
+全 M 区间 1.11-1.42×。
+
+唯一的例外是 128×192：kTileK=128 下它塞不下 3 stage（120 KB > 99 KB 上限）且 spill，
+而它在 N=3072 的 0.90-wave 拟合足以压过 promotion 的节省——该条目留在 kTileK=64。
+
+> 推论：`kTileK` 同时是**流水线参数**和**promotion 节拍参数**。改它之前先问它会不会把
+> scratch 的生命期拉过 k-tile 边界，以及（blockwise）会不会让一个 scale 块被切成多次。
+
 ### 一条硬约束（实测踩到）
 
 G2S 的行 tiler 是 `kThreadNum / (kTileK/16)`，tile 的行数必须是它的整数倍：

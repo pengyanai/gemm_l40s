@@ -32,10 +32,15 @@
 | compute-sanitizer 在本容器不可用 | pip 装的 12.9.79 与驱动 535.230.02（CUDA 12.2 代）不兼容，对平凡 CUDA 程序也报 "terminated before first instrumented API call" | 别当它是 kernel 的问题；写侧越界改用 out= 参数的确定性 canary（见 ROADMAP） | 平凡程序复现 |
 | 每次 launch 调 `cudaFuncSetAttribute` | 它是真正的驱动调用，小 M 下 kernel 本体才 ~14us，开销完全可见（实测端到端 +96%） | 提升 smem 上限是 per-kernel 属性，用函数内 `static` 做成一次性 | `wrap.log`：修复后 +96% → +6.8% |
 | 从 GPU 冷态起测阶梯 | 空闲时钟 210 MHz，扫描过程中爬到 1965 MHz——小 M 在低频测、大 M 在高频测，表内部不可比 | 测量前先跑满负载预热到时钟稳定，并在文档标注跨梯子只比比值 | `LADDERS.md` 口径节 |
-| `os.environ.setdefault` 设 `TORCH_CUDA_ARCH_LIST` | 它只看 key 是否存在、不看值是否为空；pod 里该变量是空值 → 未被覆盖 → nvcc 为 7 个架构各编一遍 | 无条件赋值；单模块编译 1116s → 218s | 实测 5.1× |
+| `os.environ.setdefault` 设 `TORCH_CUDA_ARCH_LIST` | 它只看 key 是否存在、不看值是否为空；pod 里该变量是空值 → 未被覆盖 → nvcc 为 7 个架构各编一遍 | 无条件赋值（`os.environ.get(...) or "8.9"`）；单模块编译 1116s → 218s | 实测 5.1× |
+| 上一条只修了一处 | 当时改了 `tests/conftest.py`，`gemm_l40s/ops.py` 的同一行留到后来才发现——所有 bench 脚本都自己显式设了环境变量，恰好把它盖住 | 这类"进程级全局设置"的坑要按**入口点**清点，不是按出现次数；库自己的入口是最该修的那个 | 复现于一个没设环境变量的新脚本 |
 | 梯子的第一个测点 | 从相对冷的状态起测，K=512 两轮给出 1.40× 与 0.93×（`_scaled_mm` 45.4→66.1us） | 预热覆盖到第一个真实测点，或首位插一个丢弃的哑测点 | `ladders.log` vs `ladders_mnk_fixed.log` |
 | 用「重跑」代替「对照」 | 重复只能测噪声，解耦不了混淆变量：顺序梯子里「K 更大」与「跑得更靠后」完全混淆 | 配对测量（同迭代内紧邻计时）让共模时钟在比值中抵消 + bootstrap CI + 事先定死判据 | `k_dip_ab.log` |
 | 只看比值判断性能异常 | 比值下降有两种成因——我方变慢或对方变快。K=8192 的「凹陷」实为 `_scaled_mm` 在 K≈7936 换 kernel 变快 9%，我方曲线完全平滑 | 看双方绝对值并除掉线性趋势（如 us-per-1k-K） | `k_dip_mechanism.log` |
 | X-macro 的 tile 表里放模板 Config | 预处理器在编译器看到模板前就按逗号切参数，`GemmConfig<128,192,64,3,2,4,2>` 被当成 7 个实参 → "passed 10 arguments, but takes just 3" | 二选一：(a) Config 放最后、行宏收 `...`/`__VA_ARGS__`；(b) 先给 Config 起类型别名，行里就没有逗号——出货表 `gemm_fp8_tn.cu` 用的是 (b)，所以从没踩过 | `bench/tile_table.hpp` 头注释 |
 | 照名字猜 MMA 累加器的 (m,n) 归属 | `SM80/89` 原子的两个 sub-mode 与 "(rows, cols)" 直觉相反：实测 **m 由 `(v1, im)` 决定、n 由 `(v0, in)` 决定** | 任何按 (m,n) 分组的 epilogue 优化（scale 去重、按行归约）先用 `bench/probe_layout.cu` 打印真实坐标 | 猜错导致 8 个测试挂、98304 元素错 49113 |
 | 给已接近寄存器上限的 kernel 加"省算力"的缓存 | blockwise 128×192 本就 255 regs + 72B spill；scale 去重再吃 ~20 regs，省下的乘法抵不过多出来的 spill | 加缓存前先量 `regs`/`lmem`（`tile_table.hpp` 的 `base_attrs`）；已 spill 的 tile 只能减寄存器不能加 | 1024×3072×3072 冷态 1.22× → 1.14×，已回滚 |
+| 杀掉编译中的进程 | torch 的 `cpp_extension.load` 用 `build_dir/lock` 做互斥，进程被 kill 时锁不会释放；此后每次 load 都**无声挂起**（无输出、无超时），看起来像编译很慢 | 杀完顺手 `rm -f <build_dir>/lock <build_dir>/.ninja_lock`；`build_dir` 由 `ops.py` 指定为仓内 `build/`，清 `~/.cache/torch_extensions` 无效 | 两个进程各挂 13 分钟，日志 0 字节 |
+| 用计时验证一个确定性的选择 | 分发选中哪个 tile 是 (M,N) 的确定函数；拿它与**上一轮**的 forced-tile 计时比，被 4-15% 跨轮漂移淹没——tile 完全没变的那个 shape 同样"慢 11%" | 直接问选择器：`ops.fp8_tile_choice(M, N, blockwise)` 返回 `{id, TM, TN, kTileK, kStage}`，并用它写断言测试 | 8 个 shape 全被误标 MISMATCH |
+| `pgrep -f <script>` 判存活 | 模式串同时匹配到自己那条 `remote-cli job exec ... pgrep -f <script>` 命令行，恒返回 ≥1 | 用 `pgrep -f` 时排除自身，或改判日志尾部的完成标记 | 监控连报两次假 done |
+| 后台任务把 stderr 丢进 `/dev/null` | 崩溃时日志文件已被 `open(...,'w')` 建出来但 0 字节，与"还在编译"完全同形 | 脚本自身 `try/except` 把 traceback 写进同一个日志 | 排查绕了两轮 |

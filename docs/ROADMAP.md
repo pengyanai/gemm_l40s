@@ -212,12 +212,21 @@ kTileN=192 横跨 1.5 个 weight 块，`n → n/128` 在 CTA tile 内不是仿�
 `make_identity_tensor` + `partition_C` 拿每个累加器元素的全局坐标（纯下标算术，零寄存器），
 两次 scale load 落在每 warp 少数几条 L1 line 上。
 
-实测开销 **+26-29% vs per-tensor**（1024：68.2 vs 52.6us；4096：260.1 vs 206.2us；
-`bench/data/fp8_blockwise_bench.log`），来源是每次 promotion 每线程 96×(2 LDG + FMUL)。
+开销来源是每次 promotion 每线程 96×(2 LDG + FMUL)。用 per-tensor 关掉 promotion 做对照
+（369.5 → 368.3us，差值 ≈ 0）可以确认：**成本全在 blockwise 多出的那两次 `__ldg`**，
+不在 promotion 的 FADD/clear。
 `_scaled_mm` 不支持 blockwise 语义，本路径没有官方对位（生态对位是 vLLM 的 Triton
-kernel，A/B 进行中，见 [POSITIONING.md](POSITIONING.md)）。
-下一步优化：scale 按 (m 行, n 块) 去重缓存进寄存器（每线程 8 行 + ≤3 n 块 →
-每次 promotion ~11 次 LDG 而非 192 次）。
+kernel，见 [POSITIONING.md](POSITIONING.md)）。
+
+**已落地的优化：`kTileK=128`。** scale 块是 128-K，`kTileK=64` 让一个块内 promotion 跑两次
+且两次同 scale（分配律 ⇒ 第二次冗余）。改成一个 k-tile 一个 scale 块后开销 +31% → +11%，
+分发表全 M 区间 1.11-1.42×，相对误差 1.41e-3 → 1.42e-3。blockwise 因此有了独立于
+per-tensor 的 tile 表（`FP8_BW_TILES`），由 `tests/test_fp8.py` 的分发断言钉住。
+
+**已否决：scale 按 (m 行, n 块) 去重缓存进寄存器。** 想法对——瞄准的正是那些冗余 `__ldg`
+——但 `sav[2][4] + sbv[2][6]` 多吃约 20 个寄存器，加在本已 255 regs + 72B spill 的 kernel 上
+净亏（1024×3072×3072 冷态 1.22× → 1.14×），已回滚。实现时还踩到累加器 (m,n) 归属与
+sub-mode 命名相反（见[附录](APPENDIX_PITFALLS.md)，探针 `bench/probe_layout.cu`）。
 
 ## P2-2 Split-K / Stream-K
 

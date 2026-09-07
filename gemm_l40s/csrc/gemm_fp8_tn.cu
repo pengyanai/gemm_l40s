@@ -1,4 +1,5 @@
 #include <cmath>
+#include <vector>
 
 #include "gemm_fp8_tn.cuh"
 
@@ -26,6 +27,37 @@ using Fp8Tile64x128 = fp8cfg::GemmConfig<64, 128, 64, 6, 2, 4, 2, cute::bfloat16
 using Fp8Tile64x64 = fp8cfg::GemmConfig<64, 64, 64, 8, 2, 2, 2>;
 using Fp8Tile32x64 = fp8cfg::GemmConfig<32, 64, 64, 8, 2, 2, 2, cute::bfloat16_t, 1>;
 
+// Blockwise wants the same geometry but a different kTileK.
+//
+// Scales are per-128-K group and blockwise already requires K%128==0, so at kTileK=64 the
+// mainloop promotes TWICE per scale block with the SAME scale -- and acc1*s + acc2*s equals
+// (acc1+acc2)*s, so the second promotion is arithmetically redundant. Each promotion costs two
+// __ldg plus an fmaf per accumulator element, which is ~384 scalar instructions against the 48
+// MMA instructions of a k-tile; measured, that is 28% of runtime at kTileK=64.
+//
+// kTileK=128 (with kPromoteSteps = kTileK/32 = 4, what the blockwise static_assert demands)
+// makes one k-tile exactly one scale block and halves the promotion count: the overhead drops
+// 28% -> 8% and the path gains 1.11-1.42x end-to-end (bench/data/blockwise_*_ktilek128.log).
+// Accumulation depth doubles, but the measured relative error moves 1.41e-3 -> 1.42e-3: fp8
+// quantisation dominates, not accumulation.
+//
+// Two entries deliberately stay at kTileK=64:
+//   128x192 -- at kTileK=128 it cannot fit 3 stages (120KB > the 99KB cap) and spills 56B; the
+//              k64 tile's 0.90-wave fit at N=3072 beats the promotion saving (64.4 vs 70.1us).
+// The per-tensor path keeps the whole k64 table: its promotion carries no scale loads, so
+// turning promotion off entirely is worth ~0 there (369.5 vs 368.3us, bench/data/
+// pertensor_ktilek128.log) and kTileK=128 is a wash or a loss below M=4096.
+//
+// Stage counts are re-derived rather than carried over, because kTileK=128 doubles smem per
+// stage. Occupancy for the 256-thread tiles is register-bound at 1 CTA/SM regardless; the
+// 128-thread 64x64 and 32x64 keep 2 CTAs/SM only at 48KB, hence s3 and s4.
+using Fp8BwTile128x192 = Fp8Tile128x192;                                                  // k64
+using Fp8BwTile128x128 = fp8cfg::GemmConfig<128, 128, 128, 2, 2, 4, 4>;                   // 64 KB
+using Fp8BwTile64x192 = fp8cfg::GemmConfig<64, 192, 128, 3, 2, 4, 4, cute::bfloat16_t, 1>;   // 96 KB
+using Fp8BwTile64x128 = fp8cfg::GemmConfig<64, 128, 128, 3, 2, 4, 4, cute::bfloat16_t, 1>;   // 72 KB
+using Fp8BwTile64x64 = fp8cfg::GemmConfig<64, 64, 128, 3, 2, 2, 4>;                       // 48 KB
+using Fp8BwTile32x64 = fp8cfg::GemmConfig<32, 64, 128, 4, 2, 2, 4, cute::bfloat16_t, 1>;  // 48 KB
+
 // id, alias, kTileM, kTileN -- ordered widest-first; the picker only leaves a wider tile for a
 // materially better one, so this order encodes "prefer the least redundant work".
 #define FP8_TILES(X)                     \
@@ -35,6 +67,14 @@ using Fp8Tile32x64 = fp8cfg::GemmConfig<32, 64, 64, 8, 2, 2, 2, cute::bfloat16_t
   X(3, Fp8Tile64x128, 64, 128)           \
   X(4, Fp8Tile64x64, 64, 64)             \
   X(5, Fp8Tile32x64, 32, 64)
+
+#define FP8_BW_TILES(X)                    \
+  X(0, Fp8BwTile128x192, 128, 192)         \
+  X(1, Fp8BwTile128x128, 128, 128)         \
+  X(2, Fp8BwTile64x192, 64, 192)           \
+  X(3, Fp8BwTile64x128, 64, 128)           \
+  X(4, Fp8BwTile64x64, 64, 64)             \
+  X(5, Fp8BwTile32x64, 32, 64)
 
 namespace {
 
@@ -88,31 +128,39 @@ double wave_efficiency(int m, int n, int tm, int tn, int occ, int sm) {
 constexpr double kUnderfilled = 0.85;   // below this the SMs are idling; trading down can pay
 constexpr double kTradeMargin = 1.15;   // and the narrower tile must be clearly better
 
-template <bool Blockwise>
-int pick_tile(int m, int n) {
-  int best = -1;
-  double best_eff = -1.0;
-  const int sm = sm_count();
-#define X(id, alias, TM, TN)                                                       \
+// The two paths now carry different tables, so the picker is generated once per table. The
+// kernel is a template *name* and a macro parameter cannot carry one through a nested
+// expansion, so it is passed in _PICK_KERNEL (same convention as bench/tile_table.hpp).
+#define _PICK_ROW(id, alias, TM, TN)                                               \
   if ((n) % (TN) == 0) {                                                           \
-    int occ;                                                                       \
-    if constexpr (Blockwise) {                                                     \
-      occ = ctas_per_sm<alias>(gemm_fp8_blockwise_tn<alias>);                       \
-    } else {                                                                       \
-      occ = ctas_per_sm<alias>(gemm_fp8_tn<alias>);                                 \
+    const int occ = ctas_per_sm<alias>(_PICK_KERNEL<alias>);                       \
+    const double eff = wave_efficiency(m, n, TM, TN, occ, sm);                     \
+    if (best < 0 || (best_eff < kUnderfilled && eff > best_eff * kTradeMargin)) {   \
+      best = (id);                                                                 \
+      best_eff = eff;                                                              \
     }                                                                              \
-    const double eff = wave_efficiency(m, n, TM, TN, occ, sm);                      \
-    if (best < 0 ||                                                                 \
-        (best_eff < kUnderfilled && eff > best_eff * kTradeMargin)) {                \
-      best = (id);                                                                  \
-      best_eff = eff;                                                               \
-    }                                                                              \
-    if (best_eff >= kUnderfilled) return best;   /* nothing narrower can win now */  \
+    if (best_eff >= kUnderfilled) return best;  /* nothing narrower can win now */  \
   }
-  FP8_TILES(X)
-#undef X
-  return best;
-}
+
+#define DEFINE_PICKER(FN, TABLE)  \
+  int FN(int m, int n) {          \
+    int best = -1;                \
+    double best_eff = -1.0;       \
+    const int sm = sm_count();    \
+    TABLE(_PICK_ROW)              \
+    return best;                  \
+  }
+
+#define _PICK_KERNEL gemm_fp8_tn
+DEFINE_PICKER(pick_tile_pt, FP8_TILES)
+#undef _PICK_KERNEL
+
+#define _PICK_KERNEL gemm_fp8_blockwise_tn
+DEFINE_PICKER(pick_tile_bw, FP8_BW_TILES)
+#undef _PICK_KERNEL
+
+#undef DEFINE_PICKER
+#undef _PICK_ROW
 
 [[noreturn]] void reject_n(int64_t n) {
   TORCH_CHECK(false, "gemm_fp8: N=", n, " must be a multiple of 64 (192 and 128 are the fast "
@@ -126,7 +174,7 @@ torch::Tensor forward_fp8(torch::Tensor a, torch::Tensor b, torch::Tensor scale_
                           torch::Tensor scale_b) {
   auto d = torch::empty({a.size(0), b.size(0)}, a.options().dtype(torch::kBFloat16));
   const int m = static_cast<int>(a.size(0)), n = static_cast<int>(b.size(0));
-  switch (pick_tile<false>(m, n)) {
+  switch (pick_tile_pt(m, n)) {
 #define X(id, alias, TM, TN) \
   case id:                   \
     launch_gemm_fp8<alias>(d, a, b, scale_a, scale_b); \
@@ -143,15 +191,34 @@ torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Ten
                                     torch::Tensor scale_b) {
   auto d = torch::empty({a.size(0), b.size(0)}, a.options().dtype(torch::kBFloat16));
   const int m = static_cast<int>(a.size(0)), n = static_cast<int>(b.size(0));
-  switch (pick_tile<true>(m, n)) {
+  switch (pick_tile_bw(m, n)) {
 #define X(id, alias, TM, TN) \
   case id:                   \
     launch_gemm_fp8_blockwise<alias>(d, a, b, scale_a, scale_b); \
     break;
-    FP8_TILES(X)
+    FP8_BW_TILES(X)
 #undef X
     default:
       reject_n(n);
   }
   return d;
+}
+
+// Which tile would dispatch choose? The choice is a deterministic integer, so exposing it lets
+// tests pin the dispatch table directly instead of inferring it from timings -- an inference
+// that does not survive the 4-15% run-to-run drift between benchmark rounds.
+// Returns {id, kTileM, kTileN, kTileK, kStage}.
+std::vector<int64_t> fp8_tile_choice(int64_t m, int64_t n, bool blockwise) {
+  const int mm = static_cast<int>(m), nn = static_cast<int>(n);
+  const int id = blockwise ? pick_tile_bw(mm, nn) : pick_tile_pt(mm, nn);
+  if (id < 0) reject_n(nn);
+#define X(i, alias, TM, TN) \
+  case i: return {i, TM, TN, alias::kTileK, alias::kStage};
+  if (blockwise) {
+    switch (id) { FP8_BW_TILES(X) default: break; }
+  } else {
+    switch (id) { FP8_TILES(X) default: break; }
+  }
+#undef X
+  reject_n(nn);
 }

@@ -26,7 +26,9 @@
 `torch._scaled_mm` 不支持 blockwise；**vLLM 把 CUTLASS blockwise 路径门在 sm90+、
 SGLang 门在 sm120，L40S 上两者都回落到 Triton kernel**——而 Triton 在 sm89 dense GEMM
 上实测全面落后 cuBLAS 13-100%（[附录 #6](APPENDIX_PITFALLS.md)）。
-本仓 blockwise：68.2us @ M=1024（per-tensor 52.6us 的 +29%）。
+本仓 blockwise：64.4us @ 1024×3072×3072。该 shape 仍走 kTileK=64 的 128×192（wave 拟合
+0.90，压过 promotion 的节省）；其余 M 已切到 kTileK=128，blockwise 相对 per-tensor 的开销
+从 +31% 降到 +11%，分发表全区间 1.11-1.42×（[BENCHMARK](BENCHMARK.md)）。
 已完成直接 A/B（同输入同语义，`bench/data/blockwise_ab.log`）：**18 组可比 shape 赢 16 组，
 1.08-1.93×**，最大优势区 M=512-1024（1024×3072×3072：67.0us vs 129.6us = 1.93×）；正确性同级。
 输的 2 组是小 M + 大 K（M≤256, **K=6144**）：128×192 tile 只铺 16-24 个 CTA，142 SM 空转，
