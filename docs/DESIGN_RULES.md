@@ -18,19 +18,71 @@ waves      = CTA 总数 / 并发容量
 
 ### 判据
 
-**让 waves 落在整数的正下方**（0.85~1.00、1.85~2.00、…）。
-`waves = 1.05` 是最差的情况：多出来的 0.05 要占满一整轮，尾波浪费 95%。
+分两部分：**轮数**（机器要跑几遍才把所有 CTA 做完）× **单个 CTA 的代价**。
 
 ```
-效率上界 ≈ waves / ⌈waves⌉
+CTA 总数 = ⌈M / kTileM⌉ × ⌈N / kTileN⌉
+轮数     = ⌈CTA 总数 / SM_COUNT⌉
+单 CTA   ≈ kTileM·kTileN            (MMA，tensor core 上界)
+          + (kTileM + kTileN)·B     (它必须读进来的操作数字节，B ≈ 50 MAC/byte)
+cost     = 轮数 × 单 CTA            ← 取最小的那个 tile
 ```
+
+K 对所有候选是同一个值，会被约掉，所以不出现。
+轮数里的 `⌈⌉` 就是 wave 量化：多出来的零头要占满一整轮。
+
+### ⚠️ 占用率不是吞吐的倍数
+
+轮数的分母是 **SM 数，不是 SM × ctas_per_sm**。同一个 SM 上并存的两个 CTA
+**共用同一批 tensor core**——占用率买到的是延迟遮蔽，不是两倍吞吐。
+
+按 `SM × occ` 去除会得到一个荒谬的推论：**占用率高的 tile 反而被扣分**。
+实测后果（`bench/data/grid_sweep.csv`，M=16、N=4096、blockwise）：
+
+| tile | CTA | occ | `CTA/(SM·occ)` | 实测 |
+|---|---|---|---|---|
+| 128×128 | 32 | 1 | 0.23 | 62.5us |
+| 64×128 | 32 | 1 | 0.23 | — |
+| 64×64 | 64 | 2 | **0.23** | — |
+| 32×64 | 64 | 2 | **0.23** | **15.5us** |
+
+窄 tile 的 CTA 数翻倍，被 occ 翻倍**精确抵消**，四个候选打成平手，
+"最宽优先"于是留下了最差的那个——**慢 4.03×**。
+
+### blockwise 的第三个因子
+
+blockwise 每个 k-tile 做一次 promotion、每个累加元素两次 scale `__ldg`，
+它占 CTA 的比例 ∝ `1/kTileK`（见[定律 4](#定律-4--sm_89-fp8-tensor-core-的累加不是全精度-fp32)）：
+
+```
+cost ×= (kTileK + 28) / kTileK        // 仅 blockwise；per-tensor 的 promotion 实测免费
+```
+
+28 不是拟合出来的，是实测开销反推的：`(1+g/64)/(1+g/128) = 1.31/1.11` ⇒ g ≈ 28。
+
+### 这套判据的验证方式
+
+在 M×N 网格上把每个形状的**所有** tile 都强制跑一遍拿到真值
+（16 个 M × 6 个 N × 2 条路径，`bench/data/grid_sweep.csv`），
+**K=4096 定常数，K=8192 完全留出**：
+
+| | 命中最优 (拟合) | 最大偏差 (拟合) | 命中最优 (留出) | 最大偏差 (留出) |
+|---|---|---|---|---|
+| per-tensor 旧判据 | 63/96 | 1.50× | 64/96 | 1.51× |
+| per-tensor 新判据 | **92/96** | **1.06×** | **85/96** | **1.19×** |
+| blockwise 旧判据 | 50/96 | 4.03× | 51/96 | 4.68× |
+| blockwise 新判据 | **86/96** | **1.09×** | **85/96** | **1.24×** |
+
+两个常数都落在平台中段而不是尖峰上（B 在 40-60 之间、g 在 16-32 之间结果不变），
+所以不是踩在刀尖上的拟合。实现见 `tile_cost()`；分发结果由
+`tests/test_fp8.py::test_dispatch_regret_against_recorded_grid` 对着这张网格回放钉住。
 
 ### L40S 上的验证（142 SM）
 
 | shape | tile | CTA | ctas/SM | waves | 效率上界 | 实测 vs cuBLAS |
 |---|---|---|---|---|---|---|
 | 1024×3072×3072 | 128×192 | 128 | 1 | **0.90** | 90% | **1.42×** |
-| 1024×3072×3072 | 128×128 | 192 | 2 | 0.68 | 68% | 1.11× |
+| 1024×3072×3072 | 128×128 | 192 | 2 | 0.68 | 68% | 1.11× |  ← 此列**不可**用来除 waves，见上
 | 4096×3072×3072 | 128×192 | 512 | 1 | 3.61 | 90% | 0.92× |
 | 256×3072×3072 | 128×192 | 32 | 1 | **0.23** | 23% | **0.59×** |
 | 256×3072×3072 | 128×96 | 64 | 2 | 0.23 | — | 1.03× |
@@ -40,35 +92,21 @@ waves      = CTA 总数 / 并发容量
 
 ### 落地：tile 分发表
 
-候选集用已实测过的 5 个，在 host 侧按 waves 选：
+出货实现是 `gemm_l40s/csrc/gemm_fp8_tn.cu` 的 `tile_cost()` + 每张表一个的 argmin
+（tile 表本身在 `fp8_tiles.hpp`，per-tensor 与 blockwise 各一张）：
 
 ```cpp
-struct TileSpec { int tm, tn, tk, stages, warps, ctas_per_sm; };
-
-static constexpr TileSpec kCandidates[] = {
-    {128,  96, 32, 3, 4, 2},   // 极小 M
-    {128, 128, 32, 4, 4, 1},   // 小 M
-    {128, 192, 32, 3, 4, 1},   // 中 M（1024 附近最优）
-    {128, 256, 32, 3, 4, 1},   // 大 M / 大 N
-    {256, 128, 32, 3, 4, 1},   // 大 M
-};
-
-// 选 waves 最接近"整数正下方"的那个：frac(waves) 最大，且 waves >= 0.8
-static const TileSpec &pick(int M, int N, int sm_count) {
-  const TileSpec *best = &kCandidates[0];
-  double best_score = -1;
-  for (const auto &t : kCandidates) {
-    double w = double(ceil_div(M, t.tm) * ceil_div(N, t.tn)) / (sm_count * t.ctas_per_sm);
-    double score = w / std::ceil(w);          // 效率上界
-    if (w < 0.8) score *= w / 0.8;            // 太少 wave 会让 SM 空转，惩罚
-    if (score > best_score) { best_score = score; best = &t; }
-  }
-  return *best;
+double tile_cost(int m, int n, int tm, int tn, int tk, int sm, bool blockwise) {
+  const double ctas   = double((m + tm - 1) / tm) * double((n + tn - 1) / tn);
+  const double rounds = std::ceil(ctas / double(sm));          // 分母是 SM，不是 SM×occ
+  const double per_cta = double(tm) * tn + double(tm + tn) * kBytePrice;
+  const double promo   = blockwise ? (tk + kPromoBias) / double(tk) : 1.0;
+  return rounds * per_cta * promo;                             // 取最小
 }
 ```
 
-实测按 shape 选最优 tile 相对固定 128×192 的收益：
-`M=256` **+74%**、`M=512` **+34%**、`M=4096` **+8%**、`M=8192×N=3072` **+9%**。
+平票时保留表里靠前的（表按最宽优先排），即"同代价选冗余最少的"。
+它不做任何 CUDA 查询——`ctas_per_sm` 的占用率查询随旧判据一起删掉了，分发只剩纯算术。
 
 ---
 

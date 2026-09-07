@@ -1,80 +1,7 @@
 #include <cmath>
 #include <vector>
 
-#include "gemm_fp8_tn.cuh"
-
-// Tile menu. All six pass the config's static asserts (MMA footprint, G2S row tiler, epilogue
-// thread layout, C-staging fits one A stage); kAccRegsPerThread stays <= 192, the largest value
-// measured not to spill (docs/DESIGN_RULES.md rule 2 -- fp8 promotion holds two fp32 fragments).
-//
-//   tile      warps  stages  threads  acc regs  smem AB   role
-//   128x192   (2,4)    3       256      192      60 KB    large-M fast path (49.2us @1024x3072x3072)
-//   128x128   (2,4)    3       256      128      48 KB    large-M, N%128 family (4096/8192/...)
-//    64x192   (2,4)    5       256       96      80 KB    small-M: half the M tile, deeper pipe
-//    64x128   (2,4)    6       256       64      72 KB    small-M, N%128
-//    64x64    (2,2)    8       128       64      64 KB    tiny-M: 3x the CTAs of a 192-wide tile
-//    32x64    (2,2)    8       128       32      48 KB    tiny-M, fits 2 CTAs/SM
-//
-// Small tiles exist for occupancy, not for arithmetic: at M=128, N=3072 the 128x192 tile only
-// launches 16 CTAs onto 142 SMs (rule 1: 0.11 waves), so most of the machine idles and the
-// kernel reaches nowhere near the ~12us bandwidth floor. Shrinking the tile multiplies the CTA
-// count; the extra A/B re-reads it costs are served by the 96 MB L2 (both operands fit), so the
-// HBM traffic that sets the floor is unchanged.
-using Fp8Tile128x192 = fp8cfg::GemmConfig<128, 192, 64, 3, 2, 4, 2>;
-using Fp8Tile128x128 = fp8cfg::GemmConfig<128, 128, 64, 3, 2, 4, 2>;
-using Fp8Tile64x192 = fp8cfg::GemmConfig<64, 192, 64, 5, 2, 4, 2, cute::bfloat16_t, 1>;
-using Fp8Tile64x128 = fp8cfg::GemmConfig<64, 128, 64, 6, 2, 4, 2, cute::bfloat16_t, 1>;
-using Fp8Tile64x64 = fp8cfg::GemmConfig<64, 64, 64, 8, 2, 2, 2>;
-using Fp8Tile32x64 = fp8cfg::GemmConfig<32, 64, 64, 8, 2, 2, 2, cute::bfloat16_t, 1>;
-
-// Blockwise wants the same geometry but a different kTileK.
-//
-// Scales are per-128-K group and blockwise already requires K%128==0, so at kTileK=64 the
-// mainloop promotes TWICE per scale block with the SAME scale -- and acc1*s + acc2*s equals
-// (acc1+acc2)*s, so the second promotion is arithmetically redundant. Each promotion costs two
-// __ldg plus an fmaf per accumulator element, which is ~384 scalar instructions against the 48
-// MMA instructions of a k-tile; measured, that is 28% of runtime at kTileK=64.
-//
-// kTileK=128 (with kPromoteSteps = kTileK/32 = 4, what the blockwise static_assert demands)
-// makes one k-tile exactly one scale block and halves the promotion count: the overhead drops
-// 28% -> 8% and the path gains 1.11-1.42x end-to-end (bench/data/blockwise_*_ktilek128.log).
-// Accumulation depth doubles, but the measured relative error moves 1.41e-3 -> 1.42e-3: fp8
-// quantisation dominates, not accumulation.
-//
-// Two entries deliberately stay at kTileK=64:
-//   128x192 -- at kTileK=128 it cannot fit 3 stages (120KB > the 99KB cap) and spills 56B; the
-//              k64 tile's 0.90-wave fit at N=3072 beats the promotion saving (64.4 vs 70.1us).
-// The per-tensor path keeps the whole k64 table: its promotion carries no scale loads, so
-// turning promotion off entirely is worth ~0 there (369.5 vs 368.3us, bench/data/
-// pertensor_ktilek128.log) and kTileK=128 is a wash or a loss below M=4096.
-//
-// Stage counts are re-derived rather than carried over, because kTileK=128 doubles smem per
-// stage. Occupancy for the 256-thread tiles is register-bound at 1 CTA/SM regardless; the
-// 128-thread 64x64 and 32x64 keep 2 CTAs/SM only at 48KB, hence s3 and s4.
-using Fp8BwTile128x192 = Fp8Tile128x192;                                                  // k64
-using Fp8BwTile128x128 = fp8cfg::GemmConfig<128, 128, 128, 2, 2, 4, 4>;                   // 64 KB
-using Fp8BwTile64x192 = fp8cfg::GemmConfig<64, 192, 128, 3, 2, 4, 4, cute::bfloat16_t, 1>;   // 96 KB
-using Fp8BwTile64x128 = fp8cfg::GemmConfig<64, 128, 128, 3, 2, 4, 4, cute::bfloat16_t, 1>;   // 72 KB
-using Fp8BwTile64x64 = fp8cfg::GemmConfig<64, 64, 128, 3, 2, 2, 4>;                       // 48 KB
-using Fp8BwTile32x64 = fp8cfg::GemmConfig<32, 64, 128, 4, 2, 2, 4, cute::bfloat16_t, 1>;  // 48 KB
-
-// id, alias, kTileM, kTileN -- ordered widest-first; the picker only leaves a wider tile for a
-// materially better one, so this order encodes "prefer the least redundant work".
-#define FP8_TILES(X)                     \
-  X(0, Fp8Tile128x192, 128, 192)         \
-  X(1, Fp8Tile128x128, 128, 128)         \
-  X(2, Fp8Tile64x192, 64, 192)           \
-  X(3, Fp8Tile64x128, 64, 128)           \
-  X(4, Fp8Tile64x64, 64, 64)             \
-  X(5, Fp8Tile32x64, 32, 64)
-
-#define FP8_BW_TILES(X)                    \
-  X(0, Fp8BwTile128x192, 128, 192)         \
-  X(1, Fp8BwTile128x128, 128, 128)         \
-  X(2, Fp8BwTile64x192, 64, 192)           \
-  X(3, Fp8BwTile64x128, 64, 128)           \
-  X(4, Fp8BwTile64x64, 64, 64)             \
-  X(5, Fp8BwTile32x64, 32, 64)
+#include "fp8_tiles.hpp"
 
 namespace {
 
@@ -90,74 +17,70 @@ int sm_count() {
   return v;
 }
 
-// Occupancy is a property of (config, kernel), and both are template parameters here, so the
-// static is per-instantiation and the driver query happens once per kernel per process.
-template <typename Config, typename Kern>
-int ctas_per_sm(Kern kern) {
-  static const int v = [&] {
-    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
-    int b = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kern, Config::kThreadNum, Config::kShmSize);
-    return b > 0 ? b : 1;
-  }();
-  return v;
-}
+// Estimated cost of running (m, n) on a given tile. Lower wins; the picker is an argmin.
+//
+//   time ~ (sequential CTA rounds) x (cost of one CTA)
+//
+//   rounds    = ceil(CTAs / SMs). Deliberately NOT SMs x occupancy: two co-resident CTAs share
+//               the SM's tensor cores, so occupancy hides latency but does not multiply
+//               throughput. Dividing by it is what broke the previous score -- at M=16 a
+//               2-CTA/SM tile launches exactly twice the CTAs, the division cancelled that, so
+//               every narrow tile tied with 128x128 and "widest wins" kept the worst candidate
+//               (measured 4.68x off the best tile).
+//   per CTA   = tm*tn (MACs, tensor-core bound) + (tm+tn)*kBytePrice (the operand bytes it has
+//               to read). K is common to every candidate at a given shape, so it cancels out.
+//   blockwise = x (kTileK + kPromoBias)/kTileK. Promotion runs once per k-tile and costs two
+//               scale __ldg per accumulator element, so its share of a CTA goes as 1/kTileK.
+//               Per-tensor gets no such factor: promotion without scale loads is free there
+//               (369.5 vs 368.3us with it switched off, bench/data/pertensor_ktilek128.log).
+//
+// kBytePrice is the machine balance in MACs per operand byte; 50 corresponds to ~3.7 TB/s of L2
+// read against the fp8 tensor-core rate, the right order for Ada. kPromoBias is not fitted --
+// it is what the measured blockwise overheads (+31% at kTileK=64, +11% at 128) imply:
+// (1+g/64)/(1+g/128) = 1.31/1.11 gives g = 28.
+//
+// Constants chosen on the K=4096 half of bench/data/grid_sweep.csv (96 shapes per path) and
+// checked against the K=8192 half they never saw. Worst-case regret against the measured best
+// tile: blockwise 4.03x -> 1.09x fitted, 4.68x -> 1.24x held out; per-tensor 1.50x -> 1.06x and
+// 1.51x -> 1.19x. Both constants sit mid-plateau, so the choice is not on a knife edge.
+constexpr double kBytePrice = 50.0;   // MACs per byte of operand traffic
+constexpr double kPromoBias = 28.0;   // blockwise promotion, in kTileK units
 
-// Rule 1: waves = CTAs / (SMs * CTAs-per-SM). waves/ceil(waves) is the fraction of the launched
-// capacity that does useful work -- it penalises both an idle machine (waves < 1) and a ragged
-// tail (waves just over an integer), which is exactly the pair of failure modes small M hits.
-double wave_efficiency(int m, int n, int tm, int tn, int occ, int sm) {
+double tile_cost(int m, int n, int tm, int tn, int tk, int sm, bool blockwise) {
   const double ctas = double((m + tm - 1) / tm) * double((n + tn - 1) / tn);
-  const double waves = ctas / (double(sm) * double(occ));
-  return waves / std::ceil(waves);
+  const double rounds = std::ceil(ctas / double(sm));
+  const double per_cta = double(tm) * double(tn) + double(tm + tn) * kBytePrice;
+  const double promo = blockwise ? (double(tk) + kPromoBias) / double(tk) : 1.0;
+  return rounds * per_cta * promo;
 }
 
-// A narrow tile is a remedy for an idle machine, not a general optimisation: once the launch
-// already fills the GPU several times over, every tile's tail loss is negligible and the only
-// remaining difference is arithmetic intensity, which the widest tile wins. So: start from the
-// widest divisible tile and only trade down while the machine is measurably underfilled.
-//
-// Without kUnderfilled the metric inverts at large M -- at M=4096 every tile scores ~0.98 and a
-// 64x64 tile would edge out 128x192 on rounding alone, while doing 3x the A and 2x the B
-// re-reads (128x192 is the measured best there at 204us).
-//
-// best_eff only ever grows, and a candidate is only adopted while best_eff < kUnderfilled, so
-// once the bar is cleared no later tile can win -- the loop returns early. That keeps the
-// large-M path (which takes the very first candidate) down to a single occupancy lookup;
-// dispatch overhead is ~2us and shows up at small M, where the kernel itself is only ~15us.
-constexpr double kUnderfilled = 0.85;   // below this the SMs are idling; trading down can pay
-constexpr double kTradeMargin = 1.15;   // and the narrower tile must be clearly better
-
-// The two paths now carry different tables, so the picker is generated once per table. The
-// kernel is a template *name* and a macro parameter cannot carry one through a nested
-// expansion, so it is passed in _PICK_KERNEL (same convention as bench/tile_table.hpp).
-#define _PICK_ROW(id, alias, TM, TN)                                               \
-  if ((n) % (TN) == 0) {                                                           \
-    const int occ = ctas_per_sm<alias>(_PICK_KERNEL<alias>);                       \
-    const double eff = wave_efficiency(m, n, TM, TN, occ, sm);                     \
-    if (best < 0 || (best_eff < kUnderfilled && eff > best_eff * kTradeMargin)) {   \
-      best = (id);                                                                 \
-      best_eff = eff;                                                              \
-    }                                                                              \
-    if (best_eff >= kUnderfilled) return best;  /* nothing narrower can win now */  \
+// One picker per table. Strict < keeps the earlier row on a tie, and the tables are ordered
+// widest-first, so equal-cost candidates resolve to the least redundant work.
+#define _PICK_ROW(id, alias, TM, TN)                                                    \
+  if ((n) % (TN) == 0) {                                                                \
+    const double c = tile_cost(m, n, TM, TN, alias::kTileK, sm, _PICK_BLOCKWISE);        \
+    if (best < 0 || c < best_cost) {                                                    \
+      best = (id);                                                                      \
+      best_cost = c;                                                                    \
+    }                                                                                   \
   }
 
-#define DEFINE_PICKER(FN, TABLE)  \
-  int FN(int m, int n) {          \
-    int best = -1;                \
-    double best_eff = -1.0;       \
-    const int sm = sm_count();    \
-    TABLE(_PICK_ROW)              \
-    return best;                  \
+#define DEFINE_PICKER(FN, TABLE)   \
+  int FN(int m, int n) {           \
+    int best = -1;                 \
+    double best_cost = 0.0;        \
+    const int sm = sm_count();     \
+    TABLE(_PICK_ROW)               \
+    return best;                   \
   }
 
-#define _PICK_KERNEL gemm_fp8_tn
+#define _PICK_BLOCKWISE false
 DEFINE_PICKER(pick_tile_pt, FP8_TILES)
-#undef _PICK_KERNEL
+#undef _PICK_BLOCKWISE
 
-#define _PICK_KERNEL gemm_fp8_blockwise_tn
+#define _PICK_BLOCKWISE true
 DEFINE_PICKER(pick_tile_bw, FP8_BW_TILES)
-#undef _PICK_KERNEL
+#undef _PICK_BLOCKWISE
 
 #undef DEFINE_PICKER
 #undef _PICK_ROW

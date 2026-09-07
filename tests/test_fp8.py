@@ -18,9 +18,14 @@ accumulator does. So a correct FP8 GEMM must be gated in two separate ways:
     fp32) -- this is the kernel-correctness gate and is tight
   * against full-precision truth -- only meaningful against quantisation_budget()
 """
+import csv
+import os
+
 import pytest
 
 import tolerance
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SHAPES = [(1024, 3072, 3072), (4096, 3072, 3072)]
 
@@ -872,18 +877,36 @@ def test_tile_ladder_agrees_across_sizes(torch_cuda, matmul_fp8, fp8_variants, M
 # 4-15% clock drift between benchmark rounds (docs/APPENDIX_PITFALLS.md).
 # --------------------------------------------------------------------------------------
 
-# (M, N) -> (kTileM, kTileN, kTileK, kStage), measured optima in bench/data/blockwise_*.log
+# (M, N) -> (kTileM, kTileN, kTileK, kStage). Expectations regenerated from the measured grid
+# in bench/data/grid_sweep.csv; every row below is the fastest tile there unless noted.
 BLOCKWISE_DISPATCH = [
-    (64, 4096, (32, 64, 128, 4)),
-    (128, 4096, (32, 64, 128, 4)),
+    (16, 4096, (32, 64, 128, 4)),
+    (64, 4096, (32, 64, 128, 4)),        # 1.05x off the best tile
+    (128, 4096, (64, 64, 128, 3)),
     (256, 4096, (64, 128, 128, 3)),
     (512, 4096, (128, 128, 128, 2)),
+    (1024, 4096, (128, 128, 128, 2)),
     (4096, 4096, (128, 128, 128, 2)),
+    (128, 3072, (64, 64, 128, 3)),
     (256, 3072, (64, 128, 128, 3)),
     (512, 3072, (64, 192, 128, 3)),
-    # N=3072 at M=1024 is the one shape where kTileK=64 still wins: the 192-wide tile lands on
-    # 0.90 waves, and at kTileK=128 it cannot hold 3 stages (120KB > the 99KB cap) and spills.
+    # The one shape where kTileK=64 still wins: 128x192 lands on 0.90 waves at N=3072, and at
+    # kTileK=128 it cannot hold three stages (120KB > the 99KB cap) and spills.
+    (1024, 3072, (128, 192, 64, 3)),     # 1.04x off
+    (4096, 3072, (128, 128, 128, 2)),
+]
+
+PER_TENSOR_DISPATCH = [
+    (16, 4096, (32, 64, 64, 8)),
+    (64, 4096, (32, 64, 64, 8)),
+    (128, 4096, (64, 64, 64, 8)),
+    (256, 4096, (64, 128, 64, 6)),
+    (512, 4096, (128, 128, 64, 3)),
+    (4096, 4096, (128, 128, 64, 3)),
+    (256, 3072, (64, 128, 64, 6)),
+    (512, 3072, (64, 192, 64, 5)),
     (1024, 3072, (128, 192, 64, 3)),
+    (4096, 3072, (128, 192, 64, 3)),
 ]
 
 
@@ -895,15 +918,58 @@ def test_blockwise_dispatch_picks_measured_optimum(fp8_blockwise, M, N, want):
         f"expected {want[0]}x{want[1]} kTileK={want[2]} s{want[3]}")
 
 
-@pytest.mark.parametrize("M,N", [(64, 4096), (256, 4096), (4096, 4096), (1024, 3072)])
-def test_per_tensor_dispatch_stays_on_ktilek_64(fp8_blockwise, M, N):
-    """Per-tensor promotion carries no scale loads, so kTileK=128 buys it nothing.
+@pytest.mark.parametrize("M,N,want", PER_TENSOR_DISPATCH)
+def test_per_tensor_dispatch_picks_measured_optimum(fp8_blockwise, M, N, want):
+    _, tm, tn, tk, st = fp8_blockwise.fp8_tile_choice(M, N, blockwise=False)
+    assert (tm, tn, tk, st) == want, (
+        f"per-tensor dispatch for M={M}, N={N} changed: got {tm}x{tn} kTileK={tk} s{st}, "
+        f"expected {want[0]}x{want[1]} kTileK={want[2]} s{want[3]}")
 
-    Measured: turning promotion off entirely costs 369.5 -> 368.3us at 4096x4096x4096, i.e.
-    nothing (bench/data/pertensor_ktilek128.log). The k64 table stays.
+
+def _load_grid():
+    """Recorded forced-tile timings: (path, M, N, K) -> {tile_id: us}, plus tile geometry."""
+    path = os.path.join(REPO_ROOT, "bench", "data", "grid_sweep.csv")
+    if not os.path.isfile(path):
+        pytest.skip("bench/data/grid_sweep.csv not present")
+    geom, times = {}, {}
+    with open(path) as fh:
+        for row in csv.reader(fh):
+            if row[0] == "tile":
+                geom[(row[1], int(row[2]))] = (int(row[3]), int(row[4]))
+            elif row[0] == "time" and row[1] != "path":
+                key = (row[1], int(row[2]), int(row[3]), int(row[4]))
+                times.setdefault(key, {})[int(row[5])] = float(row[6])
+    return geom, times
+
+
+@pytest.mark.parametrize("path,blockwise", [("pt", False), ("bw", True)])
+def test_dispatch_regret_against_recorded_grid(fp8_blockwise, path, blockwise):
+    """Replay every shape in the measured grid and bound how far dispatch can be off.
+
+    This is the test the tile-cost constants were tuned to satisfy, so it is a regression fence,
+    not independent evidence: it fails loudly if a later edit to the cost model, the tile table,
+    or a tile's stage count moves the dispatcher away from the tiles that were measured fastest.
+    The bound is the measured worst case (1.24x on the held-out half) plus room for noise.
     """
-    _, _, _, tk, _ = fp8_blockwise.fp8_tile_choice(M, N, blockwise=False)
-    assert tk == 64, f"per-tensor dispatch for M={M}, N={N} moved to kTileK={tk}"
+    geom, times = _load_grid()
+    regrets, hits, total = [], 0, 0
+    for (p, M, N, K), measured in sorted(times.items()):
+        if p != path:
+            continue
+        tile_id = fp8_blockwise.fp8_tile_choice(M, N, blockwise=blockwise)[0]
+        assert tile_id in measured, f"{p} M={M} N={N}: dispatch picked tile {tile_id}, not measured"
+        best = min(measured.values())
+        regrets.append((measured[tile_id] / best, M, N, K, tile_id))
+        hits += measured[tile_id] <= best + 1e-9
+        total += 1
+    regrets.sort(reverse=True)
+    worst, M, N, K, tid = regrets[0]
+    tm, tn = geom[(path, tid)]
+    assert worst <= 1.30, (
+        f"{path}: dispatch is {worst:.2f}x off the measured best at M={M}, N={N}, K={K} "
+        f"(picked {tm}x{tn}); worst allowed 1.30x")
+    assert hits >= 0.75 * total, (
+        f"{path}: dispatch picked the measured-best tile for only {hits}/{total} shapes")
 
 
 def test_blockwise_ktilek_divides_the_scale_block(fp8_blockwise):
