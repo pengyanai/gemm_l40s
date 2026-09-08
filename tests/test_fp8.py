@@ -1117,3 +1117,116 @@ def test_l2_resident_shapes_keep_the_default_grid(torch_cuda, fp8_blockwise, M, 
                            x.float().pow(2).mean().sqrt().item(),
                            w.float().pow(2).mean().sqrt().item())
     assert maxerr < tol
+
+
+# --------------------------------------------------------------------------------------
+# Grouped (MoE) path. Contract matches vLLM's fused_moe; the tile height is the caller's
+# alignment block, not the cost model's choice.
+# --------------------------------------------------------------------------------------
+
+def _align_blocks(torch, topk_ids, num_experts, block_m):
+    """Minimal moe_align_block_size: sort (token, expert) pairs by expert, pad runs to block."""
+    topk = topk_ids.shape[1]
+    flat = topk_ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=num_experts)
+    slots, experts, pos = [], [], 0
+    for e in range(num_experts):
+        c = int(counts[e])
+        if c == 0:
+            continue
+        rows = (order[pos:pos + c] // topk).int()
+        pos += c
+        pad = (-c) % block_m
+        slots.append(rows)
+        if pad:
+            slots.append(torch.full((pad,), -1, dtype=torch.int32, device=rows.device))
+        experts.append(torch.full(((c + pad) // block_m,), e, dtype=torch.int32,
+                                  device=rows.device))
+    return torch.cat(slots), torch.cat(experts)
+
+
+def _moe_reference(torch, ops, a8, sa, b8, sb, slots, experts, block_m):
+    """Gather the rows on the host side, then run each block through the dense kernel.
+
+    Bitwise agreement is the right bar: the grouped and dense paths differ only in how A reaches
+    shared memory, so anything looser would hide exactly the failures this is here to catch.
+    Padding maps to an appended zero row -- float8 has no masked assignment, but it indexes fine.
+    """
+    P, N, K = slots.numel(), b8.shape[1], a8.shape[1]
+    T = a8.shape[0]
+    a8x = torch.cat([a8.view(torch.uint8),
+                     torch.zeros((1, K), dtype=torch.uint8, device=a8.device)]
+                    ).view(torch.float8_e4m3fn)
+    sax = torch.cat([sa, torch.zeros((1, sa.shape[1]), dtype=sa.dtype, device=sa.device)])
+    sid = slots.cpu()
+    idx = torch.where(sid >= 0, sid.long(), torch.full_like(sid.long(), T)).to(a8.device)
+    ag, sg = a8x[idx].contiguous(), sax[idx].contiguous()
+    out = torch.empty((P, N), device=a8.device, dtype=torch.bfloat16)
+    for blk, e in enumerate(experts.cpu().tolist()):
+        lo, hi = blk * block_m, (blk + 1) * block_m
+        ops.matmul_fp8_blockwise(ag[lo:hi], b8[e], sg[lo:hi], sb[e], out=out[lo:hi])
+    torch.cuda.synchronize()
+    return out
+
+
+@pytest.mark.parametrize("block_m", [32, 64, 128])
+def test_moe_grouped_matches_host_gather(torch_cuda, fp8_blockwise, block_m):
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    T, K, N, E, TOPK = 96, 512, 256, 8, 2
+    if not any(bm == block_m and N % tn == 0 for bm, tn in ops.moe_block_sizes()):
+        pytest.skip(f"no tile with block size {block_m} divides N={N}")
+    x = torch.randn((T, K), device="cuda", dtype=torch.bfloat16)
+    a8, sa = ops.quant_fp8_activation(x)
+    ws = torch.randn((E, N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    b8 = torch.empty((E, N, K), device="cuda", dtype=torch.float8_e4m3fn)
+    sbs = []
+    for e in range(E):
+        q, s = ops.quant_fp8_weight(ws[e])
+        b8[e] = q
+        sbs.append(s)
+    sb = torch.stack(sbs).contiguous()
+    topk = torch.stack([torch.randperm(E, device="cuda")[:TOPK] for _ in range(T)]).int()
+    slots, experts = _align_blocks(torch, topk, E, block_m)
+
+    want = _moe_reference(torch, ops, a8, sa, b8, sb, slots, experts, block_m)
+    got = ops.moe_blockwise_gemm(a8, b8, sa, sb, slots, experts, block_m)
+    torch.cuda.synchronize()
+    assert torch.equal(got.cpu(), want.cpu()), (
+        f"block_m={block_m}: grouped disagrees with the host-gathered dense reference on "
+        f"{int((got.cpu() != want.cpu()).sum())} of {want.numel()} elements")
+    pad = slots.cpu() < 0
+    assert bool((got.cpu()[pad] == 0).all()), "padded slots must come out exactly zero"
+
+
+def test_smem_cap_is_raised_per_kernel(torch_cuda, fp8_blockwise):
+    """Launching the grouped kernel must not stop a later dense launch from working.
+
+    ensure_smem_cap used to take the kernel as a value argument, which made its once-only static
+    shared by every kernel with the same signature -- and the dense and grouped instantiations
+    have the same signature. Only the first one launched got its dynamic shared memory cap
+    raised; the second exceeded the 48KB default, its launch failed, and its output was left as
+    whatever the allocator had returned. Both orders must work.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    ops = fp8_blockwise
+    T, K, N, BM = 128, 256, 256, 128
+    x = torch.randn((T, K), device="cuda", dtype=torch.bfloat16)
+    a8, sa = ops.quant_fp8_activation(x)
+    w = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) * 0.05
+    b8, sb = ops.quant_fp8_weight(w)
+    want = ops.matmul_fp8_blockwise(a8, b8, sa, sb).cpu()
+
+    slots = torch.arange(T, device="cuda", dtype=torch.int32)
+    experts = torch.zeros(T // BM, device="cuda", dtype=torch.int32)
+    grouped = ops.moe_blockwise_gemm(a8, b8.unsqueeze(0).contiguous(), sa,
+                                     sb.unsqueeze(0).contiguous(), slots, experts, BM)
+    after = ops.matmul_fp8_blockwise(a8, b8, sa, sb).cpu()
+    torch.cuda.synchronize()
+    assert torch.equal(grouped.cpu(), want), "grouped launch disagrees with the dense result"
+    assert torch.equal(after, want), (
+        "the dense kernel is wrong after a grouped launch: the shared-memory cap is being "
+        "raised for only one of the two instantiations")

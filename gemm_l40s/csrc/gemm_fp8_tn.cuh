@@ -708,10 +708,22 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
 // Raising the dynamic-smem cap is a per-kernel property, but cudaFuncSetAttribute is a real
 // driver call -- doing it per launch costs more than the kernel itself at small M (measured:
 // ops.matmul_fp8 was 6-96% slower than a direct binding call). Do it once per instantiation.
-template <typename Config, typename Kern>
-inline void ensure_smem_cap(Kern kern) {
-  static const bool once = [&] {
-    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+// Raise the dynamic shared memory cap once per kernel.
+//
+// The kernel is a NON-TYPE template parameter on purpose. Taking it as a value argument made the
+// static shared by every kernel with the same signature -- and gemm_fp8_blockwise_tn<C,false>
+// and <C,true> have exactly the same signature. Whichever ran first got its cap raised and the
+// other was then launched with more dynamic shared memory than it was allowed, so its launch
+// failed and its output stayed at whatever torch.empty had returned. That is what produced
+// "whichever kernel runs first is correct and the next one is wrong", and the run of sticky
+// cudaErrorInvalidValue failures that got blamed on the pod twice.
+//
+// Calling cudaFuncSetAttribute on every launch is not the fix: it is a real driver call and at
+// decode sizes it measured +96% end to end (docs/APPENDIX_PITFALLS.md).
+template <typename Config, auto Kern>
+inline void ensure_smem_cap() {
+  static const bool once = [] {
+    cudaFuncSetAttribute(Kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
     return true;
   }();
   (void)once;
@@ -765,7 +777,7 @@ inline void launch_gemm_fp8(torch::Tensor &d, const torch::Tensor &a, const torc
               "output must be a contiguous bf16 (M,N) tensor");
 
   auto kern = gemm_fp8_tn<Config>;
-  ensure_smem_cap<Config>(kern);
+  ensure_smem_cap<Config, gemm_fp8_tn<Config>>();
   const int n_blocks = n / Config::kTileN;
   const int m_blocks = (m + Config::kTileM - 1) / Config::kTileM;
   const int m_fast = force_m_fast >= 0
@@ -803,7 +815,7 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
               "output must be a contiguous bf16 (M,N) tensor");
 
   auto kern = gemm_fp8_blockwise_tn<Config>;
-  ensure_smem_cap<Config>(kern);
+  ensure_smem_cap<Config, gemm_fp8_blockwise_tn<Config>>();
   const int n_blocks = n / Config::kTileN;
   const int m_blocks = (m + Config::kTileM - 1) / Config::kTileM;
   const int m_fast = force_m_fast >= 0
@@ -863,7 +875,7 @@ inline void launch_gemm_fp8_moe(torch::Tensor &d, const torch::Tensor &a, const 
               "out must be a contiguous bf16 (P, N) tensor");
 
   auto kern = gemm_fp8_blockwise_tn<Config, true>;
-  ensure_smem_cap<Config>(kern);
+  ensure_smem_cap<Config, gemm_fp8_blockwise_tn<Config, true>>();
   const int n_blocks = n / Config::kTileN, m_blocks = p / Config::kTileM;
   const int m_fast = force_m_fast >= 0 ? force_m_fast
                                        : prefer_m_fast(p, n, k, Config::kTileM, Config::kTileN);

@@ -10,6 +10,11 @@ torch::Tensor forward_fp8(torch::Tensor a, torch::Tensor b, torch::Tensor scale_
 torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
                                     torch::Tensor scale_b, std::optional<torch::Tensor> out);
 std::vector<int64_t> fp8_tile_choice(int64_t m, int64_t n, bool blockwise);
+torch::Tensor forward_fp8_moe(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
+                              torch::Tensor scale_b, torch::Tensor sorted_token_ids,
+                              torch::Tensor expert_ids, int64_t block_m,
+                              std::optional<torch::Tensor> out);
+std::vector<int64_t> fp8_moe_block_sizes();
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("forward", torch::wrap_pybind_function(forward), "fp16 GEMM, fp16 accumulate");
@@ -22,4 +27,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("b"), py::arg("scale_a"), py::arg("scale_b"), py::arg("out") = std::nullopt);
   m.def("fp8_tile_choice", torch::wrap_pybind_function(fp8_tile_choice),
         "dispatch introspection: {id, kTileM, kTileN, kTileK, kStage} for (M, N, blockwise)");
+  m.def("forward_fp8_moe", torch::wrap_pybind_function(forward_fp8_moe),
+        "grouped e4m3 GEMM over experts, blockwise scales, bf16 out", py::arg("a"), py::arg("b"),
+        py::arg("scale_a"), py::arg("scale_b"), py::arg("sorted_token_ids"),
+        py::arg("expert_ids"), py::arg("block_m"), py::arg("out") = std::nullopt);
+  m.def("fp8_moe_block_sizes", torch::wrap_pybind_function(fp8_moe_block_sizes),
+        "flat (block_m, kTileN) pairs the grouped path supports");
 }

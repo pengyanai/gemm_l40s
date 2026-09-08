@@ -139,3 +139,25 @@ def fp8_tile_choice(m, n, blockwise=False):
     can be asserted directly; timing-based inference is swamped by run-to-run clock drift.
     """
     return tuple(gemm_l40s.fp8_tile_choice(int(m), int(n), bool(blockwise)))
+
+
+def moe_blockwise_gemm(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, block_m, out=None):
+    """Grouped e4m3 GEMM over experts with blockwise scales -> bf16 (P, N).
+
+    Contract matches vLLM's fused_moe, so moe_align_block_size upstream can be reused as is:
+      a  (T, K) e4m3            scale_a (T, K/128) f32
+      b  (E, N, K) e4m3         scale_b (E, ceil(N/128), K/128) f32
+      sorted_token_ids (P,) int32  row of a for each slot; negative marks padding
+      expert_ids (P/block_m,) int32
+    Padded slots come out exactly zero. block_m must be one of moe_block_sizes(); it is the
+    alignment the caller padded to, and it fixes the tile height -- only the tile width is
+    still the cost model's choice.
+    """
+    return gemm_l40s.forward_fp8_moe(a, b, scale_a.contiguous(), scale_b.contiguous(),
+                                     sorted_token_ids, expert_ids, int(block_m), out)
+
+
+def moe_block_sizes():
+    """(block_m, tile_n) pairs the grouped path can serve."""
+    flat = gemm_l40s.fp8_moe_block_sizes()
+    return [(flat[i], flat[i + 1]) for i in range(0, len(flat), 2)]

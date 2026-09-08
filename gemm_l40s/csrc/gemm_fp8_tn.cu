@@ -170,3 +170,60 @@ std::vector<int64_t> fp8_tile_choice(int64_t m, int64_t n, bool blockwise) {
 #undef X
   reject_n(nn);
 }
+
+// Grouped (MoE) entry point.
+//
+// The tile is not the cost model's choice here: moe_align_block_size pads each expert's run up
+// to a fixed block, and that block IS kTileM. The caller therefore names block_m and the only
+// freedom left is kTileN, chosen among the tiles of that height by the same cost model.
+torch::Tensor forward_fp8_moe(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
+                              torch::Tensor scale_b, torch::Tensor sorted_token_ids,
+                              torch::Tensor expert_ids, int64_t block_m,
+                              std::optional<torch::Tensor> out) {
+  const int64_t p = sorted_token_ids.size(0), n = b.size(1);
+  torch::Tensor d;
+  if (out.has_value()) {
+    d = *out;
+    TORCH_CHECK(d.scalar_type() == at::kBFloat16 && d.is_cuda() && d.is_contiguous() &&
+                d.dim() == 2 && d.size(0) == p && d.size(1) == n,
+                "out must be a contiguous bf16 (", p, ",", n, ") tensor, got ", d.sizes());
+  } else {
+    d = torch::empty({p, n}, a.options().dtype(torch::kBFloat16));
+  }
+  const int sm = sm_count();
+  int best = -1;
+  double best_cost = 0.0;
+#define X(id, alias, TM, TN)                                                             \
+  if ((TM) == block_m && n % (TN) == 0) {                                                \
+    const double c = tile_cost(static_cast<int>(block_m), static_cast<int>(n), TM, TN,    \
+                               alias::kTileK, sm, true);                                 \
+    if (best < 0 || c < best_cost) {                                                     \
+      best = (id);                                                                       \
+      best_cost = c;                                                                     \
+    }                                                                                    \
+  }
+  FP8_BW_TILES(X)
+#undef X
+  TORCH_CHECK(best >= 0, "no fp8 MoE tile with block size ", block_m, " divides N=", n,
+              "; call fp8_moe_block_sizes() for the usable pairs");
+  switch (best) {
+#define X(id, alias, TM, TN)                                                             \
+  case id:                                                                               \
+    launch_gemm_fp8_moe<alias>(d, a, b, scale_a, scale_b, sorted_token_ids, expert_ids);  \
+    break;
+    FP8_BW_TILES(X)
+#undef X
+    default:
+      break;
+  }
+  return d;
+}
+
+// (block_m, kTileN) pairs the grouped path can serve, so the caller can pick an alignment.
+std::vector<int64_t> fp8_moe_block_sizes() {
+  std::vector<int64_t> r;
+#define X(id, alias, TM, TN) r.push_back(TM); r.push_back(TN);
+  FP8_BW_TILES(X)
+#undef X
+  return r;
+}

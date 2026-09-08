@@ -13,7 +13,9 @@ is how the earlier rounds ended up debugging the symptom instead of the cause.
 import os
 import sys
 
-os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.9")
+# setdefault is wrong here: the variable is present-but-empty in this container, so it would
+# survive and nvcc would build every architecture it knows (see docs/APPENDIX_PITFALLS.md).
+os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("GEMM_ARCH") or "8.9"
 
 import torch  # noqa: E402
 import torch.utils.cpp_extension as cpp_ext  # noqa: E402
