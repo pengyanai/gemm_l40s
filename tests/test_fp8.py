@@ -1230,3 +1230,58 @@ def test_smem_cap_is_raised_per_kernel(torch_cuda, fp8_blockwise):
     assert torch.equal(after, want), (
         "the dense kernel is wrong after a grouped launch: the shared-memory cap is being "
         "raised for only one of the two instantiations")
+
+
+# --------------------------------------------------------------------------------------
+# Activation quantisation. The torch composition it replaces materialises two full fp32 copies
+# and reached 8% of peak bandwidth; these must agree with it exactly, not merely closely.
+# --------------------------------------------------------------------------------------
+
+def _torch_quant(torch, x):
+    """Reference for the quantiser. Note the tensor divisor: amax / 448.0 with a python float
+    goes through a reciprocal multiply and is one ulp high on values like 3.125/448, which is
+    enough to shift an e4m3 bucket. The CUDA kernel is the correctly-rounded one."""
+    m, k = x.shape
+    g = x.float().reshape(m, k // 128, 128)
+    amax = g.abs().amax(-1).clamp_min(1e-12)
+    s = amax / torch.full_like(amax, 448.0)
+    return (g / s.unsqueeze(-1)).to(torch.float8_e4m3fn).reshape(m, k), s.contiguous()
+
+
+@pytest.mark.parametrize("M,K", [(1, 128), (128, 256), (1000, 768), (997, 2048)])
+def test_quant_activation_matches_torch_bitwise(torch_cuda, fp8_blockwise, M, K):
+    """The CUDA path and the torch fallback are two implementations of one function.
+
+    Anything less than bitwise agreement would drift silently between them, and getting there
+    took a correction in both directions: the kernel first used val * (1/scale), and the torch
+    side divided by a python float, which torch turns into a reciprocal multiply. Both are one
+    ulp off, and with three mantissa bits one ulp moves a value into the next e4m3 bucket.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    q, s = fp8_blockwise.quant_fp8_activation(x)
+    qr, sr = _torch_quant(torch, x)
+    assert torch.equal(s, sr), "scales differ"
+    assert torch.equal(q.view(torch.uint8), qr.view(torch.uint8)), (
+        f"{int((q.view(torch.uint8) != qr.view(torch.uint8)).sum())} of {q.numel()} "
+        f"quantised values differ from the torch path")
+
+
+@pytest.mark.parametrize("M,I", [(128, 256), (1000, 768)])
+def test_silu_mul_quant_matches_reference(torch_cuda, fp8_blockwise, M, I):
+    """SwiGLU fused into the quantiser, against silu*mul in fp32 then quantise.
+
+    The kernel keeps the product in fp32 all the way to e4m3, while the reference rounds through
+    bf16 first, so exact agreement is not the right bar -- one e4m3 ulp is. The kernel is the
+    more accurate of the two.
+    """
+    torch = torch_cuda
+    torch.manual_seed(0)
+    gu = torch.randn((M, 2 * I), device="cuda", dtype=torch.bfloat16)
+    q, s = fp8_blockwise.silu_mul_quant(gu)
+    assert q.shape == (M, I) and s.shape == (M, I // 128)
+    ref = torch.nn.functional.silu(gu[:, :I].float()) * gu[:, I:].float()
+    got = q.float() * s.repeat_interleave(128, 1)
+    rel = ((got - ref).abs().max() / ref.abs().max()).item()
+    assert rel < 0.0625, f"dequantised product is {rel:.3e} off, beyond one e4m3 ulp"

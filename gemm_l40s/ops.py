@@ -38,6 +38,7 @@ gemm_l40s = load(
         os.path.join(_CSRC, "gemm_bias_tn.cu"),
         os.path.join(_CSRC, "gemm_tn.cu"),
         os.path.join(_CSRC, "gemm_fp8_tn.cu"),
+        os.path.join(_CSRC, "act_quant.cu"),
     ],
     extra_cuda_cflags=["-O2", "-std=c++17"],
     extra_include_paths=[
@@ -107,18 +108,38 @@ _E4M3_MAX = 448.0
 
 
 def quant_fp8_activation(x):
-    """Quantise (M,K) bf16/fp16/fp32 activations to e4m3 with (M, K/128) per-group scales.
+    """Quantise (M,K) activations to e4m3 with (M, K/128) per-group scales.
 
-    Each 1x128 group is scaled so its absmax lands on e4m3's +-448 ceiling; the GEMM undoes
-    the scale in fp32. Returns (x_fp8, scale) with scale ready for matmul_fp8_blockwise.
+    Each 1x128 group is scaled so its absmax lands on e4m3's +-448 ceiling; the GEMM undoes the
+    scale in fp32. Returns (x_fp8, scale) ready for matmul_fp8_blockwise.
+
+    bf16 input goes through a single-pass CUDA kernel. The torch fallback below is kept for
+    other dtypes, but it is four times off roofline -- x.float() and the divide each materialise
+    a full fp32 copy -- so do not use it on a hot path.
     """
     m, k = x.shape
     assert k % 128 == 0, f"K={k} must be a multiple of 128"
+    if x.dtype is torch.bfloat16 and x.is_cuda and x.is_contiguous():
+        q, scale = gemm_l40s.quant_act_bf16(x)
+        return q, scale
     g = x.float().reshape(m, k // 128, 128)
     amax = g.abs().amax(dim=-1).clamp_min(1e-12)
-    scale = amax / _E4M3_MAX                       # dequant scale
+    # Divide by a tensor, not by the python float: tensor/scalar goes through a reciprocal
+    # multiply and is not correctly rounded. On 3.125/448 it lands one ulp high, which is enough
+    # to move a value into the next e4m3 bucket and make the two paths disagree.
+    scale = amax / torch.full_like(amax, _E4M3_MAX)   # dequant scale
     q = (g / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).reshape(m, k)
     return q, scale.contiguous()
+
+
+def silu_mul_quant(gate_up):
+    """SwiGLU and blockwise quantisation in one pass: (M, 2I) bf16 -> (M, I) e4m3, (M, I/128) f32.
+
+    gate is columns [0, I) and up is [I, 2I), matching a fused w13 projection. This is the middle
+    of the MoE chain -- gate_up GEMM, SwiGLU, quantise, down GEMM -- and doing the two middle
+    steps together removes a full round trip of the (M, I) intermediate.
+    """
+    return tuple(gemm_l40s.silu_mul_quant_bf16(gate_up))
 
 
 def quant_fp8_weight(w):

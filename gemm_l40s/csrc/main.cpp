@@ -15,6 +15,8 @@ torch::Tensor forward_fp8_moe(torch::Tensor a, torch::Tensor b, torch::Tensor sc
                               torch::Tensor expert_ids, int64_t block_m,
                               std::optional<torch::Tensor> out);
 std::vector<int64_t> fp8_moe_block_sizes();
+std::vector<torch::Tensor> quant_act_bf16(torch::Tensor x);
+std::vector<torch::Tensor> silu_mul_quant_bf16(torch::Tensor gu);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("forward", torch::wrap_pybind_function(forward), "fp16 GEMM, fp16 accumulate");
@@ -33,4 +35,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_ids"), py::arg("block_m"), py::arg("out") = std::nullopt);
   m.def("fp8_moe_block_sizes", torch::wrap_pybind_function(fp8_moe_block_sizes),
         "flat (block_m, kTileN) pairs the grouped path supports");
+  m.def("quant_act_bf16", torch::wrap_pybind_function(quant_act_bf16),
+        "single-pass 1x128 blockwise activation quantisation, bf16 -> e4m3 + f32 scales");
+  m.def("silu_mul_quant_bf16", torch::wrap_pybind_function(silu_mul_quant_bf16),
+        "SwiGLU fused with blockwise quantisation: (M,2I) bf16 -> (M,I) e4m3 + f32 scales");
 }

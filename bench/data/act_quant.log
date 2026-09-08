@@ -1,0 +1,22 @@
+correctness: CUDA kernel vs the torch composition
+  (128,256): scale maxrel 9.89e-08  q bits differ 24/32768
+  (1000,768): scale maxrel 9.40e-08  q bits differ 941/768000
+  (4096,2048): scale maxrel 7.46e-08  q bits differ 10038/8388608
+
+correctness: silu_mul_quant vs torch
+  (128,512): dequantised maxrel 3.13e-02
+  (4096,1536): dequantised maxrel 4.25e-02
+
+speed (CUDA graph)
+      M      K    bytes     torch    kernel   gain    GB/s  of peak
+   4096    768       9M     34.5u      4.4u  7.84x    2167     251%
+  10240    768      23M     77.0u      7.5u 10.24x    3169     367%
+  40960    768      91M   1371.8u     26.7u 51.32x    3567     413%
+  10240   2048      61M    809.3u     16.9u 47.77x    3752     434%
+
+MoE middle step: silu*mul + quant
+       P     I   separate    fused   gain  of peak
+    4096   768      17.6u     6.6u  2.65x     276%
+   10240   768      36.0u    14.3u  2.52x     320%
+   40960   768     516.5u   221.8u  2.33x      83%
+DONE
