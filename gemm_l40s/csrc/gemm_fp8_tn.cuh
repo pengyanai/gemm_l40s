@@ -44,7 +44,7 @@
 #pragma once
 
 // Bisection switches for the grouped path. Bit 0: take the dense copy instead of the gather.
-// Bit 1: skip the A-scale row remap. Bit 2: skip the row_cache fill and the expert offsets.
+// Bit 1: skip the A-scale row remap. Bit 2: skip the expert base offsets.
 // With an identity row_map and one expert every one of these is supposed to be a no-op, so any
 // bit that changes the answer names the bug.
 #ifndef GATHER_DISABLE
@@ -433,7 +433,8 @@ template <typename Config, bool kGather = false>
 __global__ void __launch_bounds__(Config::kThreadNum)
 gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
                       const float *sa, const float *sb, int m, int n, int k, int m_fast,
-                      const int *row_map = nullptr, const int *expert_ids = nullptr) {
+                      const int *row_map = nullptr, const int *expert_ids = nullptr,
+                      int a_rows = 0) {
   using namespace cute;
   using TIn = typename Config::TIn;
   using TOut = typename Config::TOut;
@@ -471,21 +472,22 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   // Grouped (MoE) mode. The CTA's M block belongs to one expert, so B and its scales are just
   // an indexed base; the A rows are gathered through row_map, whose padding slots are negative.
   // A padded row is ZFILLed to zero, so its output row comes out exactly zero without a mask.
-  constexpr int kRowCacheLen = kGather ? Config::kTileM : 1;
-  __shared__ int row_cache[kRowCacheLen];
+  // Grouped (MoE) mode: this CTA's M block belongs to one expert, so B and its scales are an
+  // indexed base. row_map is read straight from gmem rather than staged in shared memory -- a
+  // static __shared__ array here was the only structural difference between the two
+  // instantiations apart from the copy itself, and the reads are L1-resident anyway.
   if constexpr (kGather) {
     if (!GATHER_SKIP_PROLOGUE) {
-    const int e = expert_ids[iy];
-    Bptr = static_cast<const void *>(static_cast<const TIn *>(Bptr) + size_t(e) * n * k);
-    sb += size_t(e) * size_t((n + kScaleBlk - 1) / kScaleBlk) * size_t(kb_stride);
-    for (int r = idx; r < Config::kTileM; r += Config::kThreadNum) {
-      row_cache[r] = row_map[iy * Config::kTileM + r];
+      const int e = expert_ids[iy];
+      Bptr = static_cast<const void *>(static_cast<const TIn *>(Bptr) + size_t(e) * n * k);
+      sb += size_t(e) * size_t((n + kScaleBlk - 1) / kScaleBlk) * size_t(kb_stride);
     }
-    }
-    __syncthreads();
   }
 
-  Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(m, k), make_stride(k, Int<1>{}));
+  // A has a_rows rows (the token count); m is the row count of D, which in grouped mode is the
+  // padded slot count and is larger. Only D and the coordinate tensors may use m.
+  Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(a_rows ? a_rows : m, k),
+                         make_stride(k, Int<1>{}));
   Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr), make_shape(n, k), make_stride(k, Int<1>{}));
   Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
 
@@ -572,7 +574,7 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
 #pragma unroll
       for (int pass = 0; pass < Config::kTileM / kThrM; ++pass) {
         const int r = pass * kThrM + lane_m;
-        const int tok = row_cache[r];
+        const int tok = row_map[iy * Config::kTileM + r];
         const TIn *src = static_cast<const TIn *>(Aptr) + size_t(tok < 0 ? 0 : tok) * size_t(k)
                          + size_t(src_tile) * kTileK + lane_k * kVec;
         // SmemLayoutA carries the swizzle, so ask it for the offset instead of assuming one.
@@ -641,8 +643,8 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
         int mr = get<0>(c) < m_last ? get<0>(c) : m_last;
         if constexpr (kGather) {
           if (!GATHER_SKIP_REMAP) {
-            const int tok = row_cache[mr - iy * Config::kTileM];
-            mr = tok < 0 ? 0 : tok;   // padded rows carry a zero accumulator; any row works
+            const int tok = row_map[mr];   // mr is already the clamped global row
+            mr = tok < 0 ? 0 : tok;        // padded rows carry a zero accumulator; any row works
           }
         }
         const float s = __ldg(sa_kb + mr * kb_stride) *
@@ -812,7 +814,7 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
       scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), m, n, k, m_fast,
       // the dense path never gathers; a function pointer does not carry default arguments
-      nullptr, nullptr);
+      nullptr, nullptr, m);
 }
 
 // Grouped (MoE) launch. Contract follows vLLM's fused_moe so the alignment machinery upstream
@@ -869,5 +871,5 @@ inline void launch_gemm_fp8_moe(torch::Tensor &d, const torch::Tensor &a, const 
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(), scale_a.data_ptr<float>(),
       scale_b.data_ptr<float>(), p, n, k, m_fast, sorted_token_ids.data_ptr<int>(),
-      expert_ids.data_ptr<int>());
+      expert_ids.data_ptr<int>(), t);
 }
