@@ -1,0 +1,20 @@
+[gpu] NVIDIA L40S   E=128 topk=8
+
+shape         T |     vLLM cfg (M,N,K,g,w,s)     vLLM |  ours blk     ours  speedup
+gate_up      16 |           16,128,128,1,4,3   395.6u |        32   412.0u    0.96x
+gate_up      64 |          16,128,128,32,4,3   587.1u |        32   606.0u    0.97x
+gate_up     256 |          64,128,128,32,4,3   622.1u |        32   622.1u    1.00x
+gate_up    1024 |          64,128,128,32,4,3   654.8u |        32   646.2u    1.01x
+gate_up    4096 |          64,128,128,32,4,3  1067.7u |       128  1039.5u    1.03x
+down         16 |           16,128,128,1,4,3   199.7u |        32   217.0u    0.92x
+down         64 |          16,128,128,32,4,3   297.5u |        32   320.1u    0.93x
+down        256 |          64,128,128,32,4,3   313.7u |        32   323.0u    0.97x
+down       1024 |          64,128,128,32,4,3   356.2u |        32   358.5u    0.99x
+down       4096 |          64,128,128,32,4,3   568.3u |       128   611.9u    0.93x
+
+DONE
+real slots 128/256   maxdiff 1.192e-07   rel 1.320e-07   exact False
+vLLM  nonzero rows 128/128
+ours  nonzero rows 128/256  (real slots 128)
+vLLM  std 1.1310   ours std 1.1310
+DONE
