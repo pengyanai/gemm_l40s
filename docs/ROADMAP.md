@@ -346,15 +346,44 @@ L40S 一律回落 Triton。这是本仓唯一"别处没有"的方向。
 `GATHER_DISABLE=7` 时 kernel 体与 dense 等价却仍然出错，所以**问题在 kernel 体之外**：
 `launch_gemm_fp8_moe` 的参数、网格，或 `<Config,true>` 这个实例化本身。
 
+### 结论：性能上与 vLLM 打平，**不构成推动理由**
+
+P0 的关键测量做完了（`bench/data/moe_vs_vllm.log`）。对手是从 wheel 里**逐字提取**的
+vLLM Triton `fused_moe`（wheel 是 CUDA 13 装不进来，只能提取 kernel 源码），
+用 vLLM 自己的 `get_default_config` 选配置，CUDA graph 下计时：
+
+| shape | T | vLLM | 本仓 | 比值 |
+|---|---|---|---|---|
+| gate_up | 16 | 395.6us | 412.0us | 0.96× |
+| gate_up | 256 | 622.1us | 622.1us | 1.00× |
+| gate_up | 4096 | 1067.7us | 1039.5us | 1.03× |
+| down | 16 | 199.7us | 217.0us | 0.92× |
+| down | 1024 | 356.2us | 358.5us | 0.99× |
+| down | 4096 | 568.3us | 611.9us | 0.93× |
+
+**0.92-1.03×，基本打平、平均略输。** 而且对方还多做一件事：
+它把 C 写成 `(M, topk, N)` 并按 `sorted_token_ids` **散写**，本仓写 `(P, N)` 连续序——
+工作更多却不落下风，所以这个比值对我们是偏乐观的。
+
+数值交叉验证过（最大差 1.19e-7 纯 bf16 末位、真实槽位全部写到、std 一致），
+对比有效，不是对手提前退出。
+
+> ⚠️ **之前报的 1.46-4.42× 是对着「`index_select` + 每专家一次 dense」——没人真跑的基线。**
+> 真实对手 vLLM 的默认配置在 MoE 上是合理的（`BLOCK_SIZE_M` 随 T 从 16 变到 64、
+> `GROUP_SIZE_M=32` 做 L2 复用），不是 dense blockwise 那种"不随 M 变的死默认"。
+> 我把 dense 上的发现直接搬到了 MoE 上没有复核——和 M-fast 那次是同一类前提迁移错误。
+
+### 还剩下的价值（都不是性能理由）
+
+- **正确性与契约**：与 host-gather 参照逐位相同、padding 精确为零、契约与 `fused_moe` 对齐
+- **是 CUDA 不是 Triton**，对不想依赖 Triton 编译期的部署是个选项
+- **整链只散写一次**（vLLM 每次 GEMM 都散写）——这个差异只有把两次 GEMM 串起来才体现
+
 ### 下一步
 
-1. 护栏张量：在 `d` 前后各放一块常量缓冲，跑完检查是否被改写——直接确认越界方向与范围
-2. 若护栏被破 → 逐个收窄：`m` 传的是 `p`（padded 行数）而 `A` 的真实行数是 `T`，
-   dense copy 分支在 `kGather` 下仍会按 `make_shape(m, k)` 去读 A，**P > T 时必然越界读**。
-   最小测试里 P = T = 128 掩盖了这一点，但 `GATHER_DISABLE` 各档都失败说明还有别的
-3. 修好后按四级阶梯建测试：恒等映射逐位相等 → 随机置换逐位相等 → 多 expert + padding →
-   性能对比两 kernel 基线（`index_select` + dense GEMM）
-
-### ⚠️ 集群访问
-
-`remote-cli` 凭证已过期，需要 `remote-cli auth login` 后才能继续。
+1. **整链对比**（gate_up → SwiGLU+quant → down）而非单次 GEMM：
+   这是唯一还可能出现差异的地方——本仓少一次散写，且量化那步有融合 kernel
+2. 若整链仍打平 → 把 grouped 定位成「CUDA 备选实现」，不再投性能
+3. **dense 路径的对比也要重做**：那里比的同样是未调优的 Triton 默认配置，
+   而按已有实测，补配置能让它拿回 1.30-2.71×
+4. `silu_mul_quant` 的对手也不该是 torch 组合——vLLM 有自己的融合 kernel，要与它比
