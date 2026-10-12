@@ -1,0 +1,10 @@
+[gpu] NVIDIA L40S  (B2: epilogue-quantised fp8 activation)
+
+Bytes: bf16 round trip is M*N*2 (write) + M*N*2 (read); B2 skips both.
+             M×N×K | ours gemm+quant hot    B2 hot win hot | ours gemm+quant cold   B2 cold win cold | bytes saved
+128x2048x3072 |               21.7      18.7   1.16x |                 77.7      39.9    1.95x |       1.0MB (scale err 1.7e-05)
+1024x2048x3072 |               62.6      44.9   1.39x |                106.7      86.1    1.24x |       8.4MB (scale err 1.7e-05)
+1024x4096x4096 |              133.9     112.4   1.19x |                184.4     154.4    1.19x |      16.8MB (scale err 1.7e-05)
+4096x4096x4096 |              873.4     483.7   1.81x |                930.4     509.8    1.83x |      67.1MB (scale err 1.7e-05)
+
+DONE
