@@ -55,9 +55,11 @@
 #define GATHER_SKIP_PROLOGUE  (GATHER_DISABLE & 4)
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
 #include <torch/types.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <type_traits>
 
 #include <cute/tensor.hpp>
 
@@ -160,11 +162,19 @@ struct GemmConfig {
                 "epilogue C tile does not fit in one pipeline stage of sA");
 
   using R2SCopyAtomC = Copy_Atom<UniversalCopy<int>, TOut>;               // 2 x bf16
-  static constexpr int kS2GVec = 16 / sizeof(TOut);                        // 8 x bf16 = 16B
-  static constexpr int kS2GThrN = kMmaPN / kS2GVec;
-  static_assert(kMmaPM * kS2GThrN == kThreadNum,
+  // S2G thread layout: threads cover kMmaPM rows x (kThreadNum/kMmaPM) columns, each
+  // kMmaPN/(kThreadNum/kMmaPM) contiguous elements. For bf16 that is 8 (16B); for fp8 it is
+  // also 8 (8B) -- still a legal vector store, correct for every TOut width.
+  static constexpr int kS2GThrN = kThreadNum / kMmaPM;
+  static_assert(kS2GThrN * kMmaPM == kThreadNum,
                 "epilogue thread layout must cover kMmaPM x kMmaPN exactly");
-  using S2GCopyAtomC = Copy_Atom<UniversalCopy<cute::uint128_t>, TOut>;
+  static constexpr int kS2GVec = kMmaPN / kS2GThrN;
+  // vectorised store atom sized to the per-thread run: 16B for bf16 (8 elems), 8B for fp8
+  // (8 elems) -- keep it wide enough to vectorise but no wider than the thread's run.
+  using S2GCopyAtomC = std::conditional_t<
+      (kS2GVec * sizeof(TOut)) == 16,
+      Copy_Atom<UniversalCopy<cute::uint128_t>, TOut>,
+      Copy_Atom<UniversalCopy<cute::uint64_t>, TOut>>;
   using S2GCopyC = decltype(make_tiled_copy(
       S2GCopyAtomC{},
       make_layout(make_shape(Int<kMmaPM>{}, Int<kS2GThrN>{}),
@@ -429,12 +439,13 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
 // kTileN = 192 spans 1.5 weight blocks, so the n -> n/128 mapping is not affine within a CTA
 // tile; per-element coordinates come from an identity tensor (register-free index math) and
 // the two scale loads per element hit a handful of distinct L1 lines per warp.
-template <typename Config, bool kGather = false>
+template <typename Config, bool kGather = false, bool kWriteAct = false>
 __global__ void __launch_bounds__(Config::kThreadNum)
 gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
                       const float *sa, const float *sb, int m, int n, int k, int m_fast,
                       const int *row_map = nullptr, const int *expert_ids = nullptr,
-                      int a_rows = 0) {
+                      int a_rows = 0, void *act_f8 = nullptr, float *act_scale = nullptr,
+                      int act_groups = 0) {
   using namespace cute;
   using TIn = typename Config::TIn;
   using TOut = typename Config::TOut;
@@ -656,6 +667,131 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   }
 
   // epilogue: fp32 -> bf16 -> smem -> 16B stores (identical to gemm_fp8_tn)
+  if constexpr (kWriteAct) {
+    // B2: write the next layer's fp8 activation directly from the fp32 accumulator.
+    //   act_f8  (m, n) e4m3, per-128-n-group scales
+    //   act_scale (m, n/128) f32  -- one 128-wide group per output row when kTileN == 128.
+    //
+    // Reduce per-row absmax with hardware atomicMax on the fp32 bit pattern (absmax >= 0, so
+    // positive-fp32 bit order == integer order), then quantize in fp32 and vectorised-store.
+    //
+    // Layout note: cute's mma C-fragment assigns each thread a fixed m (lane decides it) with
+    // n as the value-repeat dimension, so all of a thread's tCrD elements share one row. That
+    // makes the per-row reduction one atomicMax per (row, owning-thread) -- no cross-CTA
+    // communication and no tile width > 128 needed (a 128-wide N tile is exactly one group).
+    // B2 output group is 128 columns; kTileN must be a multiple of 128. This is a dependency
+    // form so it only fires when kWriteAct is actually instantiated with a non-128 tile
+    // (the dispatcher only ever selects 128-wide tiles for B2, but the templates are compiled
+    // for every tile in the table).
+    static_assert(kWriteAct ? (Config::kTileN % kScaleBlk == 0) : true,
+                  "B2 output group is 128 columns; kTileN must be a multiple of 128");
+
+    // ---- 1+2. per-thread absmax per row, then atomicMax into the smem row array ----
+    // A thread's C-fragment can span MULTIPLE m rows (kMmaEURepeatM repeats), so reduce by the
+    // per-element row coordinate -- do not assume a fixed thread row.
+    //
+    // row_amax lives in STATIC shared memory, NOT the dynamic-smem block: the R2S staging in the
+    // fp8 store path below writes bf16 into the dynamic-smem C region, which overlaps the tail
+    // where a dynamic row_amax would sit (measured: the quantise step read a row_amax that R2S
+    // had overwritten, landing values in the wrong fp8 bucket). Each template instantiation has
+    // its own static shared, so kWriteAct instances never collide.
+    __shared__ float row_amax_s[128];
+    float *row_amax = row_amax_s;
+    if (idx == 0) {
+#pragma unroll
+      for (int r = 0; r < Config::kTileM; ++r) row_amax[r] = 0.0f;
+    }
+    __syncthreads();
+    // per-row local max across this thread's elements, keyed by the local row index
+    const int row_base = iy * Config::kTileM;
+#pragma unroll
+    for (int i = 0; i < size(tCrD); ++i) {
+      const int lr = get<0>(tCcD(i)) - row_base;
+      if (lr >= 0 && lr < Config::kTileM && get<0>(tCcD(i)) < m) {
+        atomicMax(reinterpret_cast<int *>(row_amax + lr),
+                  __float_as_int(fabsf(tCrD(i))));
+      }
+    }
+    __syncthreads();
+    // Reuse the bf16 path's R2S/S2G chain: R2S maps the fp32 fragment to bf16 smem through the
+    // mma thread layout (the ONLY correct fragment->tile mapping; partition_C of the identity
+    // is indexed differently from the fragment and misplaced whole columns), then S2G walks the
+    // full-tile identity partition, quantises bf16 -> fp8 per row and stores the activation.
+    {
+      TOut *Cshm = reinterpret_cast<TOut *>(smem_raw + ismem_read * Config::kStageBytesA);
+      auto sC = make_tensor(make_smem_ptr(Cshm), SmemLayoutC{});
+      auto r2s_tiled_copy_c = make_tiled_copy_C(R2SCopyAtomC{}, tiled_mma);
+      auto r2s_thr_copy_c = r2s_tiled_copy_c.get_slice(idx);
+      auto tCrC_r2s = r2s_thr_copy_c.retile_S(tCrD);
+      auto tCsC_r2s = r2s_thr_copy_c.partition_D(sC);
+      S2GCopyC s2g_tiled_copy_c;
+      auto s2g_thr_copy_c = s2g_tiled_copy_c.get_thread_slice(idx);
+      auto tCsC_s2g = s2g_thr_copy_c.partition_S(sC);
+      Tensor actD = make_tensor(make_gmem_ptr(static_cast<__nv_fp8_e4m3 *>(act_f8)),
+                                make_shape(m, n), make_stride(n, Int<1>{}));
+      Tensor gactD = local_tile(actD, make_tile(Int<Config::kTileM>{}, Int<Config::kTileN>{}),
+                                make_coord(iy, ix));
+      auto tCactD = s2g_thr_copy_c.partition_D(gactD);
+      auto tCactDx = group_modes<1, 3>(tCactD);
+      auto tCrC_r2sx = group_modes<1, 3>(tCrC_r2s);
+      auto tCcC_s2gx = group_modes<1, 3>(s2g_thr_copy_c.partition_D(gcD));
+      int step = size<3>(tCsC_r2s);
+#pragma unroll
+      for (int i = 0; i < size<1>(tCrC_r2sx); i += step) {
+#pragma unroll
+        for (int j = 0; j < step; ++j) {
+          auto src = tCrC_r2sx(_, i + j);
+          auto t = make_tensor_like<TOut>(src);
+#pragma unroll
+          for (int e = 0; e < size(src); ++e) {
+            t(e) = TOut(src(e));
+          }
+          cute::copy(r2s_tiled_copy_c, t, tCsC_r2s(_, 0, 0, j));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < step; ++j) {
+          // S2G source (bf16 smem) and the D identity share the same thread-slice layout, so
+          // index e addresses the same output element; write the fp8 byte by the (m, n) the
+          // identity gives (assigning the fp8 gmem partition directly by linear index does NOT
+          // correspond elementwise -- measured misplacements).
+          auto s_sub = tCsC_s2g(_, 0, 0, j);
+          auto c_sub = tCcC_s2gx(_, i + j);
+          auto *out_f8 = static_cast<__nv_fp8_e4m3 *>(act_f8);
+          for (int e = 0; e < size(c_sub); ++e) {
+            auto coord = c_sub(e);
+            const int mr = get<0>(coord);
+            if (mr < m) {
+              const int lr = mr - row_base;
+              const float s = fmaxf(row_amax[lr], 1e-12f) / 448.0f;
+              const float v = static_cast<float>(s_sub(e));
+              out_f8[size_t(mr) * n + get<1>(coord)] = __nv_fp8_e4m3(v / s);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+    // scale: one float per row per 128-group. row_amax is the post-reduction global value, so
+    // every thread reads the same scale for a given row -- duplicate writes are harmless. Write
+    // once per distinct row this thread holds (fragment rows come in consecutive groups).
+    // kTileN == 128 (enforced by dispatch), so this CTA's columns are exactly one group.
+    {
+      int prev_row = -1;
+#pragma unroll
+      for (int i = 0; i < size(tCrD); ++i) {
+        const int gr = get<0>(tCcD(i));
+        if (gr != prev_row && gr < m) {
+          prev_row = gr;
+          const int lr = gr - row_base;
+          const float s = fmaxf(row_amax[lr], 1e-12f) / 448.0f;
+          act_scale[size_t(gr) * act_groups + (get<1>(tCcD(i)) / 128)] = s;
+        }
+      }
+    }
+    return;
+  }
+
   TOut *Cshm = reinterpret_cast<TOut *>(smem_raw + ismem_read * Config::kStageBytesA);
   auto sC = make_tensor(make_smem_ptr(Cshm), SmemLayoutC{});
 
@@ -825,8 +961,8 @@ inline void launch_gemm_fp8_blockwise(torch::Tensor &d, const torch::Tensor &a,
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(),
       scale_a.data_ptr<float>(), scale_b.data_ptr<float>(), m, n, k, m_fast,
-      // the dense path never gathers; a function pointer does not carry default arguments
-      nullptr, nullptr, m);
+      // the dense path never gathers; __global__ functions cannot take default args
+      nullptr, nullptr, m, /*act_f8=*/nullptr, /*act_scale=*/nullptr, /*act_groups=*/0);
 }
 
 // Grouped (MoE) launch. Contract follows vLLM's fused_moe so the alignment machinery upstream
@@ -883,5 +1019,103 @@ inline void launch_gemm_fp8_moe(torch::Tensor &d, const torch::Tensor &a, const 
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
       d.data_ptr(), a.data_ptr(), b.data_ptr(), scale_a.data_ptr<float>(),
       scale_b.data_ptr<float>(), p, n, k, m_fast, sorted_token_ids.data_ptr<int>(),
-      expert_ids.data_ptr<int>(), t);
+      expert_ids.data_ptr<int>(), t, /*act_f8=*/nullptr, /*act_scale=*/nullptr, /*act_groups=*/0);
 }
+
+// ---- B2: write the next layer's fp8 activation directly (dense) ----
+// Same blockwise GEMM, but the epilogue emits e4m3 activations + per-128-group scales instead
+// of bf16. A/B remain fp8; the input scales are still applied during promotion; the OUTPUT is
+// re-quantised per 128-column group from the fp32 accumulator.
+template <typename Config>
+inline void launch_gemm_fp8_act(torch::Tensor &act, torch::Tensor &act_scale,
+                                const torch::Tensor &a, const torch::Tensor &b,
+                                const torch::Tensor &scale_a, const torch::Tensor &scale_b,
+                                int force_m_fast = -1) {
+  const int m = a.size(0), k = a.size(1), n = b.size(0);
+  TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
+              "gemm_fp8_act expects float8_e4m3fn inputs");
+  TORCH_CHECK(a.is_cuda() && a.is_contiguous() && b.is_cuda() && b.is_contiguous(),
+              "gemm_fp8_act expects contiguous CUDA tensors; A is (M,K), B is (N,K)");
+  TORCH_CHECK(b.size(1) == k, "K mismatch: A is (", m, ",", k, "), B is (", n, ",", b.size(1), ")");
+  TORCH_CHECK(k % 128 == 0, "blockwise scales use 128-wide K groups; K=", k, " is not a multiple");
+  // B2 emits one 128-wide output group; N%128 (tile widths are 128 only).
+  TORCH_CHECK(n % Config::kTileN == 0 && Config::kTileN == 128 && k % Config::kTileK == 0,
+              "gemm_fp8_act requires N%128==0 and K%", Config::kTileK, "==0; got N=", n, " K=", k);
+  const int kb = k / 128, ng = n / 128;
+  TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_a.dim() == 2 &&
+              scale_a.size(0) == m && scale_a.size(1) == kb && scale_a.is_contiguous(),
+              "scale_a must be a contiguous float32 (M, K/128) tensor, got ", scale_a.sizes());
+  TORCH_CHECK(scale_b.scalar_type() == at::kFloat && scale_b.dim() == 2 &&
+              scale_b.size(0) == ng && scale_b.size(1) == kb && scale_b.is_contiguous(),
+              "scale_b must be a contiguous float32 (N/128, K/128) tensor, got ", scale_b.sizes());
+  TORCH_CHECK(act.scalar_type() == at::kFloat8_e4m3fn && act.size(0) == m && act.size(1) == n &&
+              act.is_contiguous(), "act must be a contiguous float8_e4m3fn (M,N) tensor");
+  TORCH_CHECK(act_scale.scalar_type() == at::kFloat && act_scale.dim() == 2 &&
+              act_scale.size(0) == m && act_scale.size(1) == ng && act_scale.is_contiguous(),
+              "act_scale must be a contiguous float32 (M, N/128) tensor");
+
+  auto kern = gemm_fp8_blockwise_tn<Config, false, true>;
+  ensure_smem_cap<Config, gemm_fp8_blockwise_tn<Config, false, true>>();
+  const int n_blocks = n / Config::kTileN, m_blocks = (m + Config::kTileM - 1) / Config::kTileM;
+  const int m_fast = force_m_fast >= 0 ? force_m_fast
+                                       : prefer_m_fast(m, n, k, Config::kTileM, Config::kTileN);
+  dim3 grid(m_fast ? m_blocks : n_blocks, m_fast ? n_blocks : m_blocks);
+  kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
+      /*Dptr=*/nullptr, a.data_ptr(), b.data_ptr(), scale_a.data_ptr<float>(),
+      scale_b.data_ptr<float>(), m, n, k, m_fast,
+      /*row_map=*/nullptr, /*expert_ids=*/nullptr, /*a_rows=*/m,
+      act.data_ptr(), act_scale.data_ptr<float>(), ng);
+}
+
+// ---- B2 grouped (MoE): same, but the output rows are the sorted token slots ----
+template <typename Config>
+inline void launch_gemm_fp8_moe_act(torch::Tensor &act, torch::Tensor &act_scale,
+                                    const torch::Tensor &a, const torch::Tensor &b,
+                                    const torch::Tensor &scale_a, const torch::Tensor &scale_b,
+                                    const torch::Tensor &sorted_token_ids,
+                                    const torch::Tensor &expert_ids) {
+  const int t = a.size(0), k = a.size(1), e = b.size(0), n = b.size(1), p = sorted_token_ids.size(0);
+  TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
+              "moe gemm_act expects float8_e4m3fn inputs");
+  TORCH_CHECK(a.is_cuda() && a.is_contiguous() && b.is_cuda() && b.is_contiguous() && b.dim() == 3,
+              "moe gemm_act expects contiguous CUDA tensors; a is (T,K), b is (E,N,K)");
+  TORCH_CHECK(b.size(2) == k, "K mismatch: a is (", t, ",", k, "), b is (", e, ",", n, ",",
+              b.size(2), ")");
+  TORCH_CHECK(k % 128 == 0, "blockwise scales use 128-wide K groups; K=", k, " is not a multiple");
+  TORCH_CHECK(n % Config::kTileN == 0 && Config::kTileN == 128 && k % Config::kTileK == 0,
+              "moe gemm_act requires N%128==0 and K%", Config::kTileK, "==0; got N=", n, " K=", k);
+  TORCH_CHECK(p % Config::kTileM == 0,
+              "sorted_token_ids length ", p, " must be a multiple of the tile's block size ",
+              Config::kTileM, " -- align with this block size upstream");
+  TORCH_CHECK(expert_ids.numel() == p / Config::kTileM,
+              "expert_ids must have one entry per M block: expected ", p / Config::kTileM,
+              ", got ", expert_ids.numel());
+  TORCH_CHECK(sorted_token_ids.scalar_type() == at::kInt && expert_ids.scalar_type() == at::kInt &&
+              sorted_token_ids.is_contiguous() && expert_ids.is_contiguous(),
+              "sorted_token_ids and expert_ids must be contiguous int32");
+  const int kb = k / 128, nb = (n + 127) / 128, ng = n / 128;
+  TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_a.dim() == 2 &&
+              scale_a.size(0) == t && scale_a.size(1) == kb && scale_a.is_contiguous(),
+              "scale_a must be a contiguous float32 (T, K/128) tensor, got ", scale_a.sizes());
+  TORCH_CHECK(scale_b.scalar_type() == at::kFloat && scale_b.dim() == 3 && scale_b.size(0) == e &&
+              scale_b.size(1) == nb && scale_b.size(2) == kb && scale_b.is_contiguous(),
+              "scale_b must be a contiguous float32 (E, ceil(N/128), K/128) tensor, got ",
+              scale_b.sizes());
+  TORCH_CHECK(act.scalar_type() == at::kFloat8_e4m3fn && act.dim() == 2 && act.size(0) == p &&
+              act.size(1) == n && act.is_contiguous(),
+              "act must be a contiguous float8_e4m3fn (P, N) tensor");
+  TORCH_CHECK(act_scale.scalar_type() == at::kFloat && act_scale.dim() == 2 &&
+              act_scale.size(0) == p && act_scale.size(1) == ng && act_scale.is_contiguous(),
+              "act_scale must be a contiguous float32 (P, N/128) tensor");
+
+  auto kern = gemm_fp8_blockwise_tn<Config, true, true>;
+  ensure_smem_cap<Config, gemm_fp8_blockwise_tn<Config, true, true>>();
+  const int n_blocks = n / Config::kTileN, m_blocks = p / Config::kTileM;
+  const int m_fast = prefer_m_fast(p, n, k, Config::kTileM, Config::kTileN);
+  dim3 grid(m_fast ? m_blocks : n_blocks, m_fast ? n_blocks : m_blocks);
+  kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
+      /*Dptr=*/nullptr, a.data_ptr(), b.data_ptr(), scale_a.data_ptr<float>(),
+      scale_b.data_ptr<float>(), p, n, k, m_fast, sorted_token_ids.data_ptr<int>(),
+      expert_ids.data_ptr<int>(), t, act.data_ptr(), act_scale.data_ptr<float>(), ng);
+}
+

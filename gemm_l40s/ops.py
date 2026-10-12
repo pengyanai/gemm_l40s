@@ -3,7 +3,8 @@ import os
 import torch
 from torch.utils.cpp_extension import load
 
-__all__ = ["matmul", "matmul_fp8", "matmul_fp8_blockwise", "quant_fp8_activation", "quant_fp8_weight"]
+__all__ = ["matmul", "matmul_fp8", "matmul_fp8_blockwise", "quant_fp8_activation",
+           "quant_fp8_weight", "matmul_fp8_act", "moe_blockwise_gemm_act"]
 
 REMOVE_NVCC_FLAGS = [
     "-D__CUDA_NO_HALF_OPERATORS__",
@@ -176,6 +177,32 @@ def moe_blockwise_gemm(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, blo
     """
     return gemm_l40s.forward_fp8_moe(a, b, scale_a.contiguous(), scale_b.contiguous(),
                                      sorted_token_ids, expert_ids, int(block_m), out)
+
+
+def matmul_fp8_act(a, b, scale_a, scale_b):
+    """e4m3 GEMM writing the next layer's fp8 activation + per-128-group scales -> (q, scale).
+
+    a: (M, K) e4m3, scale_a: (M, K/128) f32     -- per-token, per-128-K-group
+    b: (N, K) e4m3, scale_b: (N/128, K/128) f32 -- 128x128 weight blocks
+    Returns (q, scale): q (M, N) e4m3, scale (M, N/128) f32 -- exactly the input contract of
+    matmul_fp8_blockwise / matmul_fp8_act, so a fused chain can consume it directly.
+    The per-128-N-group scale is computed in the GEMM epilogue from the fp32 accumulator
+    (B2): no bf16 round trip, no separate quantisation kernel.
+    Contract: M arbitrary (predicated), K%128, N%128 (128-wide tiles carry a complete group).
+    """
+    return tuple(gemm_l40s.forward_fp8_act(a, b, scale_a.contiguous(), scale_b.contiguous()))
+
+
+def moe_blockwise_gemm_act(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, block_m):
+    """Grouped e4m3 GEMM writing fp8 activations -> (q, scale).
+
+    Same contract as moe_blockwise_gemm, but the output is (P, N) e4m3 + (P, N/128) f32
+    scales instead of bf16 -- the sorted-order chain (gate_up -> SwiGLU+quant -> down) can
+    consume it as the down GEMM's activation directly, removing one bf16 round trip.
+    block_m must be one of moe_block_sizes() with a 128-wide tile.
+    """
+    return tuple(gemm_l40s.forward_fp8_moe_act(a, b, scale_a.contiguous(), scale_b.contiguous(),
+                                               sorted_token_ids, expert_ids))
 
 
 def moe_block_sizes():

@@ -14,6 +14,12 @@ torch::Tensor forward_fp8_moe(torch::Tensor a, torch::Tensor b, torch::Tensor sc
                               torch::Tensor scale_b, torch::Tensor sorted_token_ids,
                               torch::Tensor expert_ids, int64_t block_m,
                               std::optional<torch::Tensor> out);
+std::vector<torch::Tensor> forward_fp8_act(torch::Tensor a, torch::Tensor b,
+                                           torch::Tensor scale_a, torch::Tensor scale_b);
+std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b,
+                                               torch::Tensor scale_a, torch::Tensor scale_b,
+                                               torch::Tensor sorted_token_ids,
+                                               torch::Tensor expert_ids);
 std::vector<int64_t> fp8_moe_block_sizes();
 std::vector<torch::Tensor> quant_act_bf16(torch::Tensor x);
 std::vector<torch::Tensor> silu_mul_quant_bf16(torch::Tensor gu);
@@ -33,6 +39,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "grouped e4m3 GEMM over experts, blockwise scales, bf16 out", py::arg("a"), py::arg("b"),
         py::arg("scale_a"), py::arg("scale_b"), py::arg("sorted_token_ids"),
         py::arg("expert_ids"), py::arg("block_m"), py::arg("out") = std::nullopt);
+  m.def("forward_fp8_act", torch::wrap_pybind_function(forward_fp8_act),
+        "e4m3 GEMM writing the next layer's fp8 activation + per-128-group scales (B2)",
+        py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"));
+  m.def("forward_fp8_moe_act", torch::wrap_pybind_function(forward_fp8_moe_act),
+        "grouped e4m3 GEMM writing fp8 activations + per-128-group scales (B2)",
+        py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),
+        py::arg("sorted_token_ids"), py::arg("expert_ids"));
   m.def("fp8_moe_block_sizes", torch::wrap_pybind_function(fp8_moe_block_sizes),
         "flat (block_m, kTileN) pairs the grouped path supports");
   m.def("quant_act_bf16", torch::wrap_pybind_function(quant_act_bf16),

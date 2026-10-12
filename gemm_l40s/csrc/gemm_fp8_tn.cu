@@ -152,6 +152,75 @@ torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Ten
   return d;
 }
 
+std::vector<torch::Tensor> forward_fp8_act(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
+                                           torch::Tensor scale_b) {
+  const int m = static_cast<int>(a.size(0)), n = static_cast<int>(b.size(0));
+  int best = -1;
+  const int sm = sm_count();
+  double best_cost = 0.0;
+#define X(id, alias, TM, TN)                                                             \
+  if (n % (TN) == 0) {                                                                    \
+    const double c = tile_cost(m, n, TM, TN, alias::kTileK, sm, true);                    \
+    if (best < 0 || c < best_cost) {                                                      \
+      best = (id);                                                                        \
+      best_cost = c;                                                                      \
+    }                                                                                     \
+  }
+  FP8_ACT_TILES(X)
+#undef X
+  TORCH_CHECK(best >= 0, "gemm_fp8_act: no 128-wide tile divides N=", n,
+              " (B2 needs N%128==0); got ", n);
+  auto act = torch::empty({m, n}, a.options().dtype(torch::kFloat8_e4m3fn));
+  auto act_scale = torch::empty({m, n / 128}, a.options().dtype(torch::kFloat));
+  switch (best) {
+#define X(id, alias, TM, TN)                                                             \
+  case id:                                                                               \
+    launch_gemm_fp8_act<alias>(act, act_scale, a, b, scale_a, scale_b);                  \
+    break;
+    FP8_ACT_TILES(X)
+#undef X
+    default:
+      reject_n(n);
+  }
+  return {act, act_scale};
+}
+
+std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
+                                               torch::Tensor scale_b, torch::Tensor sorted_token_ids,
+                                               torch::Tensor expert_ids) {
+  const int64_t p = sorted_token_ids.size(0), n = b.size(1);
+  int best = -1;
+  const int sm = sm_count();
+  double best_cost = 0.0;
+#define X(id, alias, TM, TN)                                                             \
+  if (n % (TN) == 0) {                                                                    \
+    const double c = tile_cost(static_cast<int>(p), static_cast<int>(n), TM, TN,          \
+                               alias::kTileK, sm, true);                                 \
+    if (best < 0 || c < best_cost) {                                                      \
+      best = (id);                                                                        \
+      best_cost = c;                                                                      \
+    }                                                                                     \
+  }
+  FP8_ACT_TILES(X)
+#undef X
+  TORCH_CHECK(best >= 0, "gemm_fp8_moe_act: no 128-wide tile divides N=", n,
+              " (B2 needs N%128==0); got ", n);
+  auto act = torch::empty({p, n}, a.options().dtype(torch::kFloat8_e4m3fn));
+  auto act_scale = torch::empty({p, n / 128}, a.options().dtype(torch::kFloat));
+  switch (best) {
+#define X(id, alias, TM, TN)                                                             \
+  case id:                                                                               \
+    launch_gemm_fp8_moe_act<alias>(act, act_scale, a, b, scale_a, scale_b,               \
+                                   sorted_token_ids, expert_ids);                        \
+    break;
+    FP8_ACT_TILES(X)
+#undef X
+    default:
+      reject_n(n);
+  }
+  return {act, act_scale};
+}
+
 // Which tile would dispatch choose? The choice is a deterministic integer, so exposing it lets
 // tests pin the dispatch table directly instead of inferring it from timings -- an inference
 // that does not survive the 4-15% run-to-run drift between benchmark rounds.

@@ -76,3 +76,9 @@ using Fp8BwTile32x64 = fp8cfg::GemmConfig<32, 64, 128, 4, 2, 2, 4, cute::bfloat1
   X(3, Fp8BwTile64x128, 64, 128)           \
   X(4, Fp8BwTile64x64, 64, 64)             \
   X(5, Fp8BwTile32x64, 32, 64)
+
+// B2 (fp8-activation output) dispatch: only 128-wide N tiles carry a complete per-128 group
+// inside one CTA. Uses the bf16-TOut blockwise tiles; B2's epilogue quantises to fp8 itself.
+#define FP8_ACT_TILES(X)                   \
+  X(1, Fp8BwTile128x128, 128, 128)         \
+  X(3, Fp8BwTile64x128, 64, 128)
