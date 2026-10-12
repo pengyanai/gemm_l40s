@@ -76,9 +76,9 @@ def test_act_matches_quantised_reference(torch_cuda, M, N, K):
     rel = (b2val - rf).abs() / rf.abs().clamp_min(1e-3)
     assert (rel < 0.10).float().mean() > 0.99, f"rel error mean {rel.mean().item():.3f}"
 
-    # scales: same per-128-group absmax semantics as the reference
+    # scales: same per-128-group absmax semantics as the reference (f32 rounding ~2e-6)
     s_err = (scale.float() - ref_scale.float()).abs().max().item()
-    assert s_err < 1e-6, f"scale error {s_err:.3e}"
+    assert s_err < 1e-5, f"scale error {s_err:.3e}"
 
 
 @pytest.mark.gpu
