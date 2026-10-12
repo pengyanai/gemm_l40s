@@ -179,7 +179,7 @@ def moe_blockwise_gemm(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, blo
                                      sorted_token_ids, expert_ids, int(block_m), out)
 
 
-def matmul_fp8_act(a, b, scale_a, scale_b):
+def matmul_fp8_act(a, b, scale_a, scale_b, out=None, out_scale=None):
     """e4m3 GEMM writing the next layer's fp8 activation + per-128-group scales -> (q, scale).
 
     a: (M, K) e4m3, scale_a: (M, K/128) f32     -- per-token, per-128-K-group
@@ -188,9 +188,12 @@ def matmul_fp8_act(a, b, scale_a, scale_b):
     matmul_fp8_blockwise / matmul_fp8_act, so a fused chain can consume it directly.
     The per-128-N-group scale is computed in the GEMM epilogue from the fp32 accumulator
     (B2): no bf16 round trip, no separate quantisation kernel.
+    Pass out / out_scale (contiguous buffers of the right shape) to write into caller-owned
+    memory -- required for CUDA graph capture (no allocation per replay).
     Contract: M arbitrary (predicated), K%128, N%128 (128-wide tiles carry a complete group).
     """
-    return tuple(gemm_l40s.forward_fp8_act(a, b, scale_a.contiguous(), scale_b.contiguous()))
+    return tuple(gemm_l40s.forward_fp8_act(a, b, scale_a.contiguous(), scale_b.contiguous(),
+                                           out, out_scale))
 
 
 def moe_blockwise_gemm_act(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, block_m):

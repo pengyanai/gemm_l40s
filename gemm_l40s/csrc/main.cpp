@@ -15,7 +15,9 @@ torch::Tensor forward_fp8_moe(torch::Tensor a, torch::Tensor b, torch::Tensor sc
                               torch::Tensor expert_ids, int64_t block_m,
                               std::optional<torch::Tensor> out);
 std::vector<torch::Tensor> forward_fp8_act(torch::Tensor a, torch::Tensor b,
-                                           torch::Tensor scale_a, torch::Tensor scale_b);
+                                           torch::Tensor scale_a, torch::Tensor scale_b,
+                                           std::optional<torch::Tensor> act_out,
+                                           std::optional<torch::Tensor> scale_out);
 std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b,
                                                torch::Tensor scale_a, torch::Tensor scale_b,
                                                torch::Tensor sorted_token_ids,
@@ -41,7 +43,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_ids"), py::arg("block_m"), py::arg("out") = std::nullopt);
   m.def("forward_fp8_act", torch::wrap_pybind_function(forward_fp8_act),
         "e4m3 GEMM writing the next layer's fp8 activation + per-128-group scales (B2)",
-        py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"));
+        py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),
+        py::arg("act_out") = std::nullopt, py::arg("scale_out") = std::nullopt);
   m.def("forward_fp8_moe_act", torch::wrap_pybind_function(forward_fp8_moe_act),
         "grouped e4m3 GEMM writing fp8 activations + per-128-group scales (B2)",
         py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),

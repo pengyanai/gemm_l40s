@@ -153,7 +153,9 @@ torch::Tensor forward_fp8_blockwise(torch::Tensor a, torch::Tensor b, torch::Ten
 }
 
 std::vector<torch::Tensor> forward_fp8_act(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
-                                           torch::Tensor scale_b) {
+                                           torch::Tensor scale_b,
+                                           std::optional<torch::Tensor> act_out,
+                                           std::optional<torch::Tensor> scale_out) {
   const int m = static_cast<int>(a.size(0)), n = static_cast<int>(b.size(0));
   int best = -1;
   const int sm = sm_count();
@@ -170,8 +172,13 @@ std::vector<torch::Tensor> forward_fp8_act(torch::Tensor a, torch::Tensor b, tor
 #undef X
   TORCH_CHECK(best >= 0, "gemm_fp8_act: no 128-wide tile divides N=", n,
               " (B2 needs N%128==0); got ", n);
-  auto act = torch::empty({m, n}, a.options().dtype(torch::kFloat8_e4m3fn));
-  auto act_scale = torch::empty({m, n / 128}, a.options().dtype(torch::kFloat));
+  // caller-owned output buffers (CUDA-graph friendly): fixed addresses, no allocation per call.
+  auto act = act_out.has_value()
+                 ? *act_out
+                 : torch::empty({m, n}, a.options().dtype(torch::kFloat8_e4m3fn));
+  auto act_scale = scale_out.has_value()
+                       ? *scale_out
+                       : torch::empty({m, n / 128}, a.options().dtype(torch::kFloat));
   switch (best) {
 #define X(id, alias, TM, TN)                                                             \
   case id:                                                                               \
