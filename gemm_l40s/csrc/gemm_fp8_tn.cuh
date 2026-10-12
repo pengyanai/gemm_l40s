@@ -439,7 +439,7 @@ gemm_fp8_tn(void *Dptr, const void *Aptr, const void *Bptr,
 // kTileN = 192 spans 1.5 weight blocks, so the n -> n/128 mapping is not affine within a CTA
 // tile; per-element coordinates come from an identity tensor (register-free index math) and
 // the two scale loads per element hit a handful of distinct L1 lines per warp.
-template <typename Config, bool kGather = false, bool kWriteAct = false>
+template <typename Config, bool kGather = false, bool kWriteAct = false, bool kSwiglu = false>
 __global__ void __launch_bounds__(Config::kThreadNum)
 gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
                       const float *sa, const float *sb, int m, int n, int k, int m_fast,
@@ -503,12 +503,15 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
 
   Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}), make_coord(iy, _));
-  Tensor gB = local_tile(B, make_tile(Int<kTileN>{}, Int<kTileK>{}), make_coord(ix, _));
-  Tensor gD = local_tile(D, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+  // kSwiglu: one B tile covers gate + up (Config::kTileN columns) feeding half as many outputs.
+  constexpr int kBCols = Config::kTileN;
+  constexpr int kOutN = kSwiglu ? Config::kTileN / 2 : Config::kTileN;
+  Tensor gB = local_tile(B, make_tile(Int<kBCols>{}, Int<kTileK>{}), make_coord(ix, _));
+  Tensor gD = local_tile(D, make_tile(Int<kTileM>{}, Int<kOutN>{}), make_coord(iy, ix));
 
   // global (m, n) coordinate of every accumulator element, as index arithmetic (no registers)
   Tensor cD = make_identity_tensor(make_shape(m, n));
-  Tensor gcD = local_tile(cD, make_tile(Int<kTileM>{}, Int<kTileN>{}), make_coord(iy, ix));
+  Tensor gcD = local_tile(cD, make_tile(Int<kTileM>{}, Int<kOutN>{}), make_coord(iy, ix));
 
   auto sA = make_tensor(make_smem_ptr(Ashm), SmemLayoutA{});
   auto sB = make_tensor(make_smem_ptr(Bshm), SmemLayoutB{});

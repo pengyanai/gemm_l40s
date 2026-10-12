@@ -82,3 +82,12 @@ using Fp8BwTile32x64 = fp8cfg::GemmConfig<32, 64, 128, 4, 2, 2, 4, cute::bfloat1
 #define FP8_ACT_TILES(X)                   \
   X(1, Fp8BwTile128x128, 128, 128)         \
   X(3, Fp8BwTile64x128, 64, 128)
+
+// SwiGLU fused into the GEMM epilogue: one B tile covers gate (first half) + up (second half)
+// of the fused w1 = [2F, K] projection, so a single A read feeds both and the epilogue computes
+// silu(gate)*up before quantising to fp8 (the fp32 accumulator is preserved -- no precision
+// loss from quantising before the nonlinearity). kTileN = 2 * 128 = 256.
+using Fp8SwigluTile64x256 = fp8cfg::GemmConfig<64, 256, 128, 2, 2, 4, 4, cute::bfloat16_t, 1>;
+
+#define FP8_SWIGLU_TILES(X)                \
+  X(0, Fp8SwigluTile64x256, 64, 256)
