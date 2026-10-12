@@ -108,3 +108,51 @@ def test_act_scale_shape(torch_cuda):
     q, scale = ops.matmul_fp8_act(a8, w8, sa, sw)
     assert q.shape == (M, N) and q.dtype == torch.float8_e4m3fn
     assert scale.shape == (M, N // 128) and scale.dtype == torch.float32
+
+
+@pytest.mark.gpu
+def test_grouped_act_matches_reference(torch_cuda):
+    """moe_blockwise_gemm_act dequantised output == grouped bf16 GEMM, within e4m3 quantisation.
+
+    The grouped path (MoE down GEMM writing fp8 activations) must agree with the grouped bf16
+    GEMM to the e4m3 quantisation granularity, exactly like the dense path.
+    """
+    torch = torch_cuda
+    from gemm_l40s import ops
+    torch.manual_seed(0)
+    E, T, N, K, TOPK, BLK = 128, 64, 2048, 3072, 8, 128
+    x = torch.randn((T, K), device="cuda", dtype=torch.bfloat16) * 0.1
+    w = torch.randn((E, N, K), device="cuda", dtype=torch.bfloat16) * 0.1
+    a8, sa = ops.quant_fp8_activation(x)
+    w8_all = torch.empty((E, N, K), device="cuda", dtype=torch.float8_e4m3fn)
+    sw_all = []
+    for e in range(E):
+        q, s = ops.quant_fp8_weight(w[e])
+        w8_all[e] = q
+        sw_all.append(s)
+    sw_all = torch.stack(sw_all)
+    ids = torch.rand((T, E), device="cuda").topk(TOPK, dim=1).indices.int()
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=E)
+    slots, experts, pos = [], [], 0
+    for e in range(E):
+        c = int(counts[e])
+        if c == 0:
+            continue
+        chunk = order[pos:pos + c].int()
+        pos += c
+        slots.append(chunk // TOPK)
+        pad = (-c) % BLK
+        if pad:
+            slots.append(torch.full((pad,), -1, dtype=torch.int32, device="cuda"))
+        experts.append(torch.full(((c + pad) // BLK,), e, dtype=torch.int32, device="cuda"))
+    mslots = torch.cat(slots)
+    mexperts = torch.cat(experts)
+
+    q, scale = ops.moe_blockwise_gemm_act(a8, w8_all, sa, sw_all, mslots, mexperts, BLK)
+    ref = ops.moe_blockwise_gemm(a8, w8_all, sa, sw_all, mslots, mexperts, BLK)
+    b2val = q.float() * scale.repeat_interleave(128, dim=1)
+    valid = mslots >= 0
+    rel = (b2val[valid] - ref[valid].float()).abs() / ref[valid].float().abs().clamp_min(1e-3)
+    assert (rel < 0.10).float().mean().item() > 0.99, f"grouped rel error {rel.mean().item():.3f}"
