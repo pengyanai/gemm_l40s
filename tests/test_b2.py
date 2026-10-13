@@ -87,10 +87,12 @@ def test_act_contract_enforced(torch_cuda, M, N, K):
     """The N%128 contract is real: N not a multiple of 128 raises, not silent garbage."""
     torch = torch_cuda
     from gemm_l40s import ops
+    # Build the weight directly as fp8 (N+64 rows) -- quant_fp8_weight would reject it for the
+    # same reason, so the kernel's own contract check must be what fires.
     a = torch.randn((M, K), device="cuda", dtype=torch.bfloat16) * 0.1
-    w = torch.randn((N + 64, K), device="cuda", dtype=torch.bfloat16) * 0.1
     a8, sa = ops.quant_fp8_activation(a)
-    w8, sw = ops.quant_fp8_weight(w)
+    w8 = torch.randn((N + 64, K), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    sw = torch.ones((N + 64 + 127) // 128, K // 128, device="cuda")
     with pytest.raises(RuntimeError, match="128"):
         ops.matmul_fp8_act(a8, w8, sa, sw)
 
@@ -156,3 +158,45 @@ def test_grouped_act_matches_reference(torch_cuda):
     valid = mslots >= 0
     rel = (b2val[valid] - ref[valid].float()).abs() / ref[valid].float().abs().clamp_min(1e-3)
     assert (rel < 0.10).float().mean().item() > 0.99, f"grouped rel error {rel.mean().item():.3f}"
+
+
+SWIGLU_SHAPES = [(128, 2048, 3072), (256, 1536, 2048), (33, 2048, 3072)]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("M,F,K", SWIGLU_SHAPES)
+def test_swiglu_act_matches_reference(torch_cuda, M, F, K):
+    """matmul_fp8_swiglu_act == full-precision silu(gate)*up then per-128-group quantise.
+
+    b is the fused w1 = [2F, K] (gate rows [0,F), up rows [F,2F)). The reference computes the
+    two half-GEMMs in fp32, applies silu(gate)*up, and quantises per 128 group -- the kernel
+    must match to the e4m3 quantisation granularity. A wrong up-scale block or a pre-SwiGLU
+    fp8 cast would show as many-bucket errors.
+    """
+    torch = torch_cuda
+    from gemm_l40s import ops
+    torch.manual_seed(0)
+    a = torch.randn((M, K), device="cuda", dtype=torch.bfloat16) * 0.1
+    w1 = torch.randn((2 * F, K), device="cuda", dtype=torch.bfloat16) * 0.1
+    a8, sa = ops.quant_fp8_activation(a)
+    w8, sw = ops.quant_fp8_weight(w1)
+
+    # full-precision reference
+    ad, wd = a8.float(), w8.float()
+    a_dq = ad * sa.repeat_interleave(128, dim=1)
+    w_dq = wd * sw.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+    gate = a_dq @ w_dq[:F].T           # (M, F)
+    up = a_dq @ w_dq[F:].T             # (M, F)
+    act = (gate / (1 + torch.exp(-gate))) * up
+    g = act.reshape(M, F // 128, 128)
+    ref_scale = g.abs().amax(dim=-1).clamp_min(1e-12) / E4M3_MAX
+    ref_q = (g / ref_scale.unsqueeze(-1)).to(torch.float8_e4m3fn).reshape(M, F)
+
+    q, scale = ops.matmul_fp8_swiglu_act(a8, w8, sa, sw)
+    assert q.shape == (M, F) and scale.shape == (M, F // 128)
+
+    b2val = q.float() * scale.repeat_interleave(128, dim=1)
+    rel = (b2val - act).abs() / act.abs().clamp_min(1e-3)
+    assert (rel < 0.10).float().mean() > 0.99, f"swiglu rel error mean {rel.mean().item():.3f}"
+    s_err = (scale.float() - ref_scale.float()).abs().max().item()
+    assert s_err < 1e-5, f"swiglu scale error {s_err:.3e}"

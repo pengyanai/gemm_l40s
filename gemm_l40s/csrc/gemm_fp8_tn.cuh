@@ -502,7 +502,10 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   // padded slot count and is larger. Only D and the coordinate tensors may use m.
   Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(a_rows ? a_rows : m, k),
                          make_stride(k, Int<1>{}));
-  Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr), make_shape(n, k), make_stride(k, Int<1>{}));
+  // kSwiglu: B is the fused w1 = [2F, K], so it spans 2n rows (gate + up); gB2 reaches row
+  // block ix + n/kOutN >= n/kOutN, which would be out of bounds of a single-n tensor.
+  Tensor B = make_tensor(make_gmem_ptr((const TIn *)Bptr),
+                         make_shape(kSwiglu ? 2 * n : n, k), make_stride(k, Int<1>{}));
   Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
 
   Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}), make_coord(iy, _));
