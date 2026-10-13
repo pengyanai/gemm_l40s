@@ -1,0 +1,33 @@
+[gpu] NVIDIA L40S  (SwiGLU fused into the gate_up epilogue)
+
+A arm = blockwise GEMM (2F wide, bf16) + silu_mul_quant;  B arm = one fused kernel.
+eager is the honest clock (the arms differ in kernel count); graph removes the launch cost the 2-kernel arm pays twice.
+
+            M×F×K |  A eager B eager    win |  A graph B graph    win |   A cold  B cold    win |     saved
+1x1536x 2048 |     26.9    23.0  1.17x |      7.5    17.6  0.43x |     27.7    37.2  0.74x |   0.01MB (scale rel 3e-03)
+32x1536x 2048 |     26.7    22.7  1.18x |      8.0    16.2  0.49x |     27.2    36.4  0.75x |   0.39MB (scale rel 5e-03)
+256x1536x 2048 |     26.6    27.6  0.96x |     16.5    20.0  0.83x |     32.6    44.6  0.73x |   3.15MB (scale rel 5e-03)
+128x2048x 3072 |     26.7    31.5  0.85x |     16.2    24.5  0.66x |     42.1    67.2  0.63x |   2.10MB (scale rel 4e-03)
+1024x2048x 3072 |     89.0   136.0  0.65x |     72.3   118.7  0.61x |    110.9   155.3  0.71x |  16.78MB (scale rel 4e-03)
+4096x4096x 4096 |    840.1  1186.5  0.71x |    923.7  1172.5  0.79x |    888.0  1203.1  0.74x | 134.22MB (scale rel 5e-03)
+
+DONE
+=== ATTRIB ===
+--- M=256 F=1536 K=2048  (2F=3072)
+  L1 blockwise bf16 out (tile 64x128):     20.8
+  L2 silu_mul_quant alone                     :     18.9
+  L1+L2 (the A arm)                           :     39.7
+  L3 B2 2F wide, 128-wide tile, no swiglu      :     26.9   (L3/L1=1.29x)
+  L4 swiglu fused, 32x128                      :     29.7   (L4/L3=1.10x)
+--- M=1024 F=2048 K=3072  (2F=4096)
+  L1 blockwise bf16 out (tile 128x128):     84.9
+  L2 silu_mul_quant alone                     :     19.2
+  L1+L2 (the A arm)                           :    104.0
+  L3 B2 2F wide, 128-wide tile, no swiglu      :    103.1   (L3/L1=1.22x)
+  L4 swiglu fused, 32x128                      :    138.6   (L4/L3=1.34x)
+DONE
+=== ATTRIB1 ===
+           M×F×K |  swiglu fused 2x B2(64x128) 1x B2 2F wide | ratio
+256x1536x 2048 |          29.9          38.4          26.8 | swg/1xB2=1.12x
+1024x2048x 3072 |         139.1         102.4         102.6 | swg/1xB2=1.36x
+DONE
