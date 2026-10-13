@@ -1,0 +1,31 @@
+===== DENSE B2 (gate_up shapes) =====
+[gpu] NVIDIA L40S  (B2 re-measured vs the CUDA quant kernel)
+
+A arm = blockwise GEMM (bf16 out) + quant_act_bf16 (single-pass CUDA kernel).
+B arm = matmul_fp8_act (epilogue quantises from the fp32 accumulator).
+For reference the OLD A arm (torch fallback: .float/amax/divide/cast) is also timed.
+
+            M×N×K |  A eager B eager    win |  A graph B graph    win |   A cold  B cold    win |  torch-fb (old win)
+1x1536x 2048 |     28.3    19.7  1.44x |      6.7    12.5  0.54x |     28.8    23.2  1.24x |      75.9     3.85x  (scale rel 2e-03)
+32x1536x 2048 |     28.3    19.8  1.43x |      7.1    13.1  0.54x |     28.6    24.5  1.17x |      76.1     3.85x  (scale rel 2e-03)
+256x1536x 2048 |     27.6    21.8  1.27x |     10.0    14.8  0.67x |     29.3    32.0  0.92x |      76.7     3.52x  (scale rel 3e-03)
+1024x1536x 2048 |     29.9    39.4  0.76x |     24.1    32.3  0.74x |     37.5    62.2  0.60x |      75.2     1.91x  (scale rel 3e-03)
+128x2048x 3072 |     28.0    25.6  1.09x |     11.9    18.7  0.63x |     29.3    38.8  0.76x |      76.2     2.97x  (scale rel 3e-03)
+1024x2048x 3072 |     47.6    59.4  0.80x |     37.5    44.9  0.83x |     75.7    83.5  0.91x |      80.6     1.36x  (scale rel 3e-03)
+4096x4096x 4096 |    394.7   447.3  0.88x |    411.0   483.3  0.85x |    453.7   507.0  0.89x |     907.2     2.03x  (scale rel 2e-03)
+
+DONE
+===== GROUPED B2 (MoE down) =====
+[gpu] NVIDIA L40S  (grouped B2, Qwen3 MoE down)
+
+E=128 N=2048 K=768 top-8 block_m=128;  A arm = grouped GEMM + quant_act_bf16
+For reference the torch-fallback A arm (what the 5.97x figure used) is also timed.
+
+ tokens       P |  A eager B eager    win |  A graph B graph    win |   A cold  B cold    win |  torch-fb   (old)
+      1    1024 |     29.7    32.1  0.92x |     17.2    24.5  0.70x |     47.2    52.2  0.90x |      78.6   2.45x
+     32   14592 |    476.9   386.5  1.23x |    470.8   379.5  1.24x |    511.7   432.1  1.18x |    1663.6   4.30x
+    256   16384 |    542.3   421.4  1.29x |    533.1   414.7  1.29x |    599.6   475.2  1.26x |    1900.5   4.51x
+   2048   24320 |    700.0   506.2  1.38x |    696.8   495.7  1.41x |    762.2   551.6  1.38x |    2801.1   5.53x
+
+DONE
+B2_HONEST_DONE
