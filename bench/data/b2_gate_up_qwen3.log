@@ -1,4 +1,0 @@
-gate_up M=1: two-pass=73.5us fused=18.9us win=3.88x
-gate_up M=64: two-pass=71.6us fused=21.0us win=3.41x
-gate_up M=256: two-pass=71.8us fused=21.5us win=3.34x
-gate_up M=1024: two-pass=72.1us fused=38.7us win=1.86x

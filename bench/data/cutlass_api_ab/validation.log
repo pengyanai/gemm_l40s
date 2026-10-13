@@ -1,0 +1,18 @@
+GEMM_FINAL_BUILD_OK
+e4bc326c32c055a7f9584e42b7a366565714f0473609718cf50c10230221ac39  gemm_l40s/csrc/gemm_fp8_tn.cuh
+38417f8a51b99d48fc112aa1fa3956713def973f9c9f39878fa278999a1e967c  build/gemm_l40s.so
+========= COMPUTE-SANITIZER
+SANITIZER_EXTENSION=/root/gemm_l40s_src/build/gemm_l40s.so
+SANITIZER_PROBE_DONE
+========= ERROR SUMMARY: 0 errors
+========= COMPUTE-SANITIZER
+SANITIZER_EXTENSION=/root/gemm_l40s_src/build/gemm_l40s.so
+SANITIZER_PROBE_DONE
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+........................................................................ [ 44%]
+.........................s.............................................. [ 89%]
+.................                                                        [100%]
+160 passed, 1 skipped in 243.46s (0:04:03)
+CONVERSION_BYTE_DIFFS=0
+GEMM_FINAL_DONE
+GEMM_FINAL_EXIT=0

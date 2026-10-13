@@ -42,7 +42,7 @@ y = matmul_fp8_blockwise(a8, b8, sa, sb)  # DeepSeek-V3 / W8A8 blockwise -> bf16
 blockwise 的 scale 骑在 rule-4 的 fp32 promotion 上（FADD→FMA，寄存器不变），
 开销 +26-29%，uniform scale 时与 per-tensor 路径逐位相同。
 
-> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是 **M 任意**、**N%64**（192/128 为快路径，6 档 tile 自动分发）、K%64。fp16 kernel 没有 predication，不满足时会静默算错或崩溃；FP8 路径有
+> **当前形状契约**：fp16 路径 M / N / K 必须分别被 **128 / 192 / 32** 整除，FP8 路径是 **M 任意**、**N%64**（192/128 为快路径，6 档 tile 自动分发）、K%64。fp16 kernel 没有 predication，launcher 会拒绝不满足契约的输入；FP8 路径有
 > `TORCH_CHECK`（blockwise 另需 K%128）。fp16 路径的补法见
 > [docs/ROADMAP.md P0-1](docs/ROADMAP.md)；越界行为特征见[附录 #10](docs/APPENDIX_PITFALLS.md)。
 
@@ -112,7 +112,7 @@ sm_89 上 bf16 只有一个 MMA 原子（`SM80_16x8x16_F32BF16BF16F32_TN`，强�
    目标：落在整数正下方（0.90、1.90…）。
 
 2) acc/thread = kTileM × kTileN / kThreadNum
-   f32 累加下 > 128 必溢出（255 寄存器上限）；FP8 promotion 下按 2× 计。
+   FP8 promotion 同时保留 scratch 和 final 两套累加器；实际 registers/spill 需由 ptxas 和 kernel attributes 确认。
    kThreadNum 是设计变量（warp 网格），不是常数。
 
 3) copy 的线程布局必须按参数推，不能写死：
@@ -163,3 +163,20 @@ L40S / CUDA 12.9 / PyTorch 2.11.0+cu129 / CUTLASS 4.7.1（3.5.0 与 4.2.0.0 亦�
 
 `ops.py` 默认 `TORCH_CUDA_ARCH_LIST='8.9'`（可用环境变量覆盖）：FP8 路径用的
 `SM89_16x8x32` 原子只在 `__CUDA_ARCH__ >= 890` 下启用。fp16 路径 8.0 与 8.9 实测无差异。
+
+
+## FP8 epilogue 与安全验收
+
+`matmul_fp8_act` / `moe_blockwise_gemm_act` 返回 FP8 output 与 per-row/per-128 FP32 scales，
+可传 `out/out_scale` 固定缓冲。值经 BF16 shared-memory staging，amax来自FP32 accumulator；
+该路径不保证与独立 BF16 quantisation 逐字节相同。Grouped 负 token 为 padding；
+非负 token<T、expert∈[0,E)须由调用方保证，block_m必须匹配routing对齐高度。
+
+CUTLASS packed conversion、canonical SW128 和 CuTe gather 的源码、固定点 A/B 与
+边界见 [BENCHMARK](docs/BENCHMARK.md)。最终验收：160 passed、1 skipped，
+转换逐字节零差、memcheck/racecheck零错误。复现：
+
+```bash
+bash bench/validate_cutlass_api.sh
+python bench/reproduce_cutlass_api_ab.py
+```

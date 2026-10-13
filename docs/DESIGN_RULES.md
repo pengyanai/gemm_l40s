@@ -23,8 +23,8 @@ waves      = CTA 总数 / 并发容量
 ```
 CTA 总数 = ⌈M / kTileM⌉ × ⌈N / kTileN⌉
 轮数     = ⌈CTA 总数 / SM_COUNT⌉
-单 CTA   ≈ kTileM·kTileN            (MMA，tensor core 上界)
-          + (kTileM + kTileN)·B     (它必须读进来的操作数字节，B ≈ 50 MAC/byte)
+单 CTA   ≈ kTileM·kTileN            (MMA 代价项)
+          + (kTileM + kTileN)·B     (操作数流量项，B = 50)
 cost     = 轮数 × 单 CTA            ← 取最小的那个 tile
 ```
 
@@ -60,22 +60,15 @@ cost ×= (kTileK + 28) / kTileK        // 仅 blockwise；per-tensor 的 promoti
 
 28 不是拟合出来的，是实测开销反推的：`(1+g/64)/(1+g/128) = 1.31/1.11` ⇒ g ≈ 28。
 
-### 这套判据的验证方式
+### 记录网格上的回放验证
 
-在 M×N 网格上把每个形状的**所有** tile 都强制跑一遍拿到真值
-（16 个 M × 6 个 N × 2 条路径，`bench/data/grid_sweep.csv`），
-**K=4096 定常数，K=8192 完全留出**：
+`bench/data/grid_sweep.csv` 记录每个形状的 forced-tile 时间；
+`tests/test_fp8.py::test_dispatch_regret_against_recorded_grid` 用它约束当前分发结果。
+K=4096 与 K=8192 都已反复查看并用于调参，属于回归数据，不能再把后者作为独立留出集。
 
-| | 命中最优 (拟合) | 最大偏差 (拟合) | 命中最优 (留出) | 最大偏差 (留出) |
-|---|---|---|---|---|
-| per-tensor 旧判据 | 63/96 | 1.50× | 64/96 | 1.51× |
-| per-tensor 新判据 | **92/96** | **1.06×** | **85/96** | **1.19×** |
-| blockwise 旧判据 | 50/96 | 4.03× | 51/96 | 4.68× |
-| blockwise 新判据 | **86/96** | **1.09×** | **85/96** | **1.24×** |
-
-两个常数都落在平台中段而不是尖峰上（B 在 40-60 之间、g 在 16-32 之间结果不变），
-所以不是踩在刀尖上的拟合。实现见 `tile_cost()`；分发结果由
-`tests/test_fp8.py::test_dispatch_regret_against_recorded_grid` 对着这张网格回放钉住。
+当前保留 `kBytePrice=50`、`kPromoBias=28`，固定项为0。`6000` 候选在 K=4096
+退化、K=8192改善，未采纳；其它常数组合的 refit 结果不能归给当前代码。
+网格回放只验证选择器对记录数据的表现，新增形状的性能仍需同轮真机 A/B。
 
 ### L40S 上的验证（142 SM）
 
@@ -315,3 +308,36 @@ G2S 的行 tiler 是 `kThreadNum / (kTileK/16)`，tile 的行数必须是它的�
 16 warp（512 线程）时 tiler = 128 行，`kTileN = 192` 除不尽 → cute **静默越界**，运行时
 `illegal memory access`。已在 config 里加 `static_assert`。（16 warp 本身也不可行：
 `__launch_bounds__(512)` 把寄存器压到 128/线程，任何 promotion 配置都溢出。）
+
+## Epilogue 与 tile 菜单约束
+
+`fp8_tiles.hpp` 是 dispatcher 与 forced-tile bench 共用的菜单。per-tensor 使用六档 kTileK=64；
+blockwise 除 128×192 外使用 kTileK=128，后者保留 k64 的容量/性能折中。B2 菜单仅保留
+128×128 和 64×128，每 CTA 包含完整的 128 列 scale group；grouped 的 tile height 必须等于
+调用方 `block_m`，避免跨专家边界取错 `expert_ids`。
+
+SwiGLU 当前为 32×128、stage=2，shared-memory 容量按 A+2B 与 C staging 的较大值计算。
+它计算 FP32 `silu(gate)*up` 后经 BF16 staging 量化；64×128 曾 launch failure，尚无资源报告
+确认寄存器因果。B2 的 amax 当前来自 FP32 accumulator，值来自 BF16 staging，桶边界附近
+可能与独立 BF16 量化不同。数值等价验证应固定相同 GEMM tile 与累加顺序。
+
+默认Python标量scale按device缓存，避免重复分配。`GEMM_ARCH`为空时仍使用8.9，
+避免环境中present-but-empty变量使扩展编译全部架构。独立量化的scale采用真除法，
+Torch fallback使用tensor divisor；reciprocal multiply可在FP8桶边界改变量化值。
+
+
+## 2026-10-13 契约与实现检查
+
+- Grouped B2 的 `block_m` 从 Python 经 pybind 传给 dispatcher，候选 `TM` 必须匹配对齐高度。
+- 所有 FP8 launcher 先验 rank、CUDA、同设备、正尺寸，再读取尺寸与指针；输出不得与输入、scale 或 routing 重叠。Grouped 索引范围由调用方保证：负 token 是 padding，非负 token < T，0 <= expert < E。
+- Kernel dynamic-smem attribute 与硬件参数按 CUDA device 缓存，使用当前 stream，并检查 attribute/launch 错误。Legacy fp16 同样使用输入设备与当前 stream。
+- 当 K tile 数少于 pipeline prologue 深度，额外 stage 复制最后一个有效 tile，保留 cp.async fence 组数量；计算仍只执行真实 K tile 数。无需越界预取。
+- B2 的每行 scale 由一个线程写一次。量化值仍经 BF16 staging，amax 暂取 FP32 accumulator；这两条精度路径不可混称。
+- Canonical SW128 使用纯 layout 类型，经 `as_position_independent_swizzle_layout` 去掉 pointer flag 后与现有 k128 layout 静态等价；k64 布局保持原样。没有使用 SM90 MMA。
+
+逐项数值与性能验收以 `bench/cutlass_api_ab.py`、全量 pytest 及 sanitizer 日志为准；实现完成不代表测量已通过。
+
+- 多份 CUDA extension 同进程 A/B 时，dynamic-smem 配置 cache 必须库内链接。`ensure_smem_cap` 使用 `static inline`，避免 GNU unique TLS 状态跨 `.so` 合并。
+- 传输 tar 保留源 mtime 时，头文件可能比远端旧对象早，Ninja 增量检查不会重建。验收前显式 touch 修改的头文件/translation unit，并记录 binary SHA256；源码哈希与“build成功”不能代替实际编入验证。
+
+- Mainloop 退出后执行 `cp_async_wait<0>()` 和 CTA barrier，再复用 A/B shared memory 作 epilogue scratch。short-K 的额外 stage 已限定安全地址，但最后一轮 ldmatrix 读与其他 warp 的 R2S 写仍需显式排序。racecheck 在 per-tensor/grouped/legacy 路径检测到该缺口。

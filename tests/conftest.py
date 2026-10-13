@@ -1,8 +1,4 @@
-"""Shared fixtures. Building the CUDA extension is expensive, so it happens once per session.
-
-ops.py calls torch.utils.cpp_extension.load() with paths relative to the CWD, so every test
-that touches the kernel must run from the repo root. chdir here rather than in each test.
-"""
+"""Shared fixtures. Building the CUDA extension is expensive, so it happens once per session."""
 import os
 import sys
 
@@ -13,23 +9,8 @@ sys.path.insert(0, REPO_ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
-def pytest_addoption(parser):
-    parser.addoption("--run-slow", action="store_true", default=False,
-                     help="also build and gate all bench variants (adds several minutes)")
-
-
 def pytest_configure(config):
-    config.addinivalue_line("markers", "slow: builds the full variant matrix")
     config.addinivalue_line("markers", "gpu: requires a CUDA device")
-
-
-def pytest_collection_modifyitems(config, items):
-    if config.getoption("--run-slow"):
-        return
-    skip = pytest.mark.skip(reason="needs --run-slow")
-    for item in items:
-        if "slow" in item.keywords:
-            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -56,23 +37,8 @@ def matmul(torch_cuda):
 
 
 @pytest.fixture(scope="session")
-def tile(matmul):
-    """Tile shape the shipped kernel is compiled with -- the current shape contract."""
-    return {"M": 128, "N": 192, "K": 32}
-
-
-@pytest.fixture(scope="session")
 def variants(torch_cuda):
-    """bench/variants3.cu -- the parameterised config carrying every bf16 configuration.
-
-    This is the primary tested surface: the shipped matmul() is fp16-only, so bf16 (the
-    training precision, and what docs/ROADMAP.md P1-2 targets) lives here. The warp grid and
-    both copy thread layouts are template parameters, which is exactly the change P0-2 asks
-    for and exactly the change that fails silently when done wrong.
-
-    Session-scoped and built into a fixed directory, so the ~4 min of nvcc is paid once and
-    ninja no-ops on every later run.
-    """
+    """bench/variants3.cu: the parameterised config carrying every bf16 configuration."""
     import time
 
     import torch.utils.cpp_extension as cpp_ext
@@ -115,7 +81,7 @@ def matmul_fp8(torch_cuda):
 
 @pytest.fixture(scope="session")
 def fp8_variants(torch_cuda):
-    """bench/variants_fp8.cu -- every FP8 config, for cross-config agreement gates."""
+    """bench/variants_fp8.cu: every FP8 config, for cross-config agreement gates."""
     import time
 
     import torch.utils.cpp_extension as cpp_ext

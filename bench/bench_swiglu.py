@@ -1,24 +1,4 @@
-"""SwiGLU fused into the GEMM epilogue vs the three-kernel chain it replaces.
-
-The chain a Qwen3 MoE layer runs today is: gate_up GEMM (2F wide, bf16 out) -> silu_mul_quant
-(read 2F bf16, write F fp8 + scales) -> down GEMM. The fused entry computes silu(gate)*up from
-two fp32 accumulators inside the gate_up epilogue, so the (M,2F) bf16 write and its read both
-disappear -- 6 bytes per output element of HBM traffic on a card whose weights never fit L2.
-
-A arm: matmul_fp8_blockwise(2F wide) + silu_mul_quant   (two kernels, bf16 intermediate)
-B arm: matmul_fp8_swiglu_act                            (one kernel, no intermediate)
-
-Three clocks per shape, because they answer different questions and disagree by 2.4x:
-
-  eager  -- one call, event-timed. The arms differ in KERNEL COUNT (2 vs 1), so this is the
-            honest per-call number and the only one that prices the fusion itself.
-  graph  -- 5 calls captured in a CUDA graph, divided by 5. This removes per-launch CPU cost,
-            which the 2-kernel arm pays twice and the fused arm once: at decode M the GPU work
-            is only a few microseconds, so the graph clock flatters the 2-kernel arm and
-            measuring ONLY this way made the fusion look 0.45x when eager says 1.34x.
-  cold   -- 160MB scrub before each call: serving-realistic on a 48GB card where every layer
-            re-reads its weights, and the clock the HBM-traffic saving should show up in.
-"""
+"""CUDA gate_up GEMM + SwiGLU quantisation versus fused epilogue, three clocks."""
 import os
 import sys
 

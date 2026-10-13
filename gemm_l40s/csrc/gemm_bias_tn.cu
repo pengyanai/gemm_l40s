@@ -2,6 +2,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <torch/types.h>
+#include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 
 #include <cute/tensor.hpp>
 
@@ -40,8 +43,6 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
   int idx = threadIdx.x;
   int ix = blockIdx.x;
   int iy = blockIdx.y;
-
-  // use Tensor notation to represent device pointer + dimension
   Tensor A = make_tensor(make_gmem_ptr((T *)Aptr), make_shape(m, k),
                          make_stride(k, Int<1>{}));  // (M, K)
   Tensor B = make_tensor(make_gmem_ptr((T *)Bptr), make_shape(n, k),
@@ -50,8 +51,6 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
                          make_stride(n, Int<1>{}));  // (M, N)
   Tensor Bias = make_tensor(make_gmem_ptr((T *)bias_ptr), make_shape(m, n),
                             make_stride(0, Int<1>{}));  // (M, N) broadcast
-
-  // slice the tensor to small one which is used for current thread block.
   Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}),
                          make_coord(iy, _));  // (kTileM, kTileK, k)
   Tensor gB = local_tile(B, make_tile(Int<kTileN>{}, Int<kTileK>{}),
@@ -60,33 +59,24 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
                          make_coord(iy, ix));  // (kTileM, kTileN)
   Tensor gBias = local_tile(Bias, make_tile(Int<kTileM>{}, Int<kTileN>{}),
                             make_coord(iy, ix));  // (kTileM, kTileN)
-
-  // shared memory
   auto sA = make_tensor(make_smem_ptr(Ashm),
                         SmemLayoutA{});  // (kTileM, kTileK, kStage)
   auto sB = make_tensor(make_smem_ptr(Bshm),
                         SmemLayoutB{});  // (kTileN, kTileK, kStage)
-
-  // method
   TiledMMA tiled_mma;
   auto thr_mma = tiled_mma.get_slice(idx);
   auto tCrA = thr_mma.partition_fragment_A(gA(_, _, 0));  // (MMA, MMA_M, MMA_K)
   auto tCrB = thr_mma.partition_fragment_B(gB(_, _, 0));  // (MMA, MMA_N, MMA_K)
-  // ptr[16b](0x7f6eebfffa00) o ((_2,_2),_4,_10):((_1,_2),_4,_16)
   auto tCrD = thr_mma.partition_fragment_C(gD);  // (MMA, MMA_M, MMA_N)
 
   clear(tCrD);
-
-  // gmem -cp.async-> shm -ldmatrix-> reg
   auto s2r_tiled_copy_a = make_tiled_copy_A(S2RCopyAtomA{}, tiled_mma);
   auto s2r_thr_copy_a = s2r_tiled_copy_a.get_slice(idx);
-  // smem_ptr[16b](0x7f5f5d000000) o ((_8,_1),_4,_2,_3):((_1,_0),_1024,16,_4096)
   auto tAsA = s2r_thr_copy_a.partition_S(sA);  // ? (CPY, CPY_M, CPY_K, kStage)
   auto tCrA_view = s2r_thr_copy_a.retile_D(tCrA);  // ? (CPY, CPY_M, CPY_K)
 
   auto s2r_tiled_copy_b = make_tiled_copy_B(S2RCopyAtomB{}, tiled_mma);
   auto s2r_thr_copy_b = s2r_tiled_copy_b.get_slice(idx);
-  // smem_ptr[16b](0x7f5f5d006000) o ((_8,_1),_5,_2,_3):((_1,_0),_1024,16,_5120)
   auto tBsB = s2r_thr_copy_b.partition_S(sB);  // ? (CPY, CPY_M, CPY_K, kStage)
   auto tCrB_view = s2r_thr_copy_b.retile_D(tCrB);  // ? (CPY, CPY_M, CPY_K)
 
@@ -102,35 +92,28 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto tBsB_copy =
       g2s_thr_copy_b.partition_D(sB);  // (CPY, CPY_N, CPY_K, kStage)
 
+  const int ntile = k / kTileK;
   int itile_to_read = 0;
   int ismem_read = 0;
   int ismem_write = 0;
-
-  // submit kStage - 1 tile
-  // gmem -> shm
 #pragma unroll
   for (int istage = 0; istage < kStage - 1; ++istage) {
-    cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, istage),
+    const int source_tile = istage < ntile ? istage : ntile - 1;
+    cute::copy(g2s_tiled_copy_a, tAgA_copy(_, _, _, source_tile),
                tAsA_copy(_, _, _, istage));
-    cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, istage),
+    cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, source_tile),
                tBsB_copy(_, _, _, istage));
     cp_async_fence();
 
     ++itile_to_read;
     ++ismem_write;
   }
-
-  // wait one submitted gmem->smem done
   cp_async_wait<kStage - 2>();
   __syncthreads();
 
   int ik = 0;
-  // smem -> reg
   cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik, ismem_read), tCrA_view(_, _, ik));
   cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik, ismem_read), tCrB_view(_, _, ik));
-
-  // loop over k: i. load tile, ii. mma
-  int ntile = k / kTileK;
 #pragma unroll 1
   for (int itile = 0; itile < ntile; ++itile) {
     int nk = size<2>(tCrA);
@@ -145,8 +128,6 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
 
         ismem_read = (ismem_read + 1) % kStage;
       }
-
-      // shm -> reg s[itile][ik + 1] -> r[ik + 1]
       cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik_next, ismem_read),
                  tCrA_view(_, _, ik_next));
       cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik_next, ismem_read),
@@ -165,8 +146,6 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
 
         cp_async_fence();
       }
-
-      // cute/algorithm/gemm.hpp
       cute::gemm(tiled_mma, tCrD /*result*/, tCrA(_, _, ik), tCrB(_, _, ik),
                  tCrD /*add mask*/);
     }  // for ik
@@ -177,9 +156,8 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
   for (int i = 0; i < size(tCrD); i++) {
     tCrD(i) = tCrD(i) + tCgBias(i);
   }
-
-  // use less shared memory as a scratchpad tile to use large wide instuction
-  // Dreg -> shm -> reg -> global
+  cp_async_wait<0>();
+  __syncthreads();
   auto sC = make_tensor(sA(_, _, ismem_read).data(), SmemLayoutC{});
 
   auto r2s_tiled_copy_c = make_tiled_copy_C(R2SCopyAtomC{}, tiled_mma);
@@ -198,12 +176,8 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
   int step = size<3>(tCsC_r2s);  // pipe
 #pragma unroll
   for (int i = 0; i < size<1>(tCrC_r2sx); i += step) {
-    // reg -> shm
 #pragma unroll
     for (int j = 0; j < step; ++j) {
-      // we add a temp tensor to cope with accumulator and output data type
-      // difference
-      // TODO(lly): use recast
       auto t = make_tensor_like<T>(tCrC_r2sx(_, i + j));
       cute::copy(tCrC_r2sx(_, i + j), t);
       cute::copy(r2s_tiled_copy_c, t, tCsC_r2s(_, 0, 0, j));
@@ -211,7 +185,6 @@ gemm_bias_tn(void *Dptr, const void *Aptr, const void *Bptr,
     __syncthreads();
 
 #pragma unroll
-    // shm -> global
     for (int j = 0; j < step; ++j) {
       cute::copy(s2g_tiled_copy_c, tCsC_s2g(_, 0, 0, j), tCgC_s2gx(_, i + j));
     }
@@ -229,8 +202,6 @@ template <typename T_, int kTileM_ = 128, int kTileN_ = 128, int kTileK_ = 32,
           typename ComputeType = T_>
 struct GemmConfig {
   using T = T_;
-
-  // tile configuration
   static constexpr int kTileM = kTileM_;
   static constexpr int kTileN = kTileN_;
   static constexpr int kTileK = kTileK_;
@@ -282,16 +253,12 @@ struct GemmConfig {
                                make_layout(make_shape(Int<1>{}, Int<8>{}))));
   using G2SCopyB = G2SCopyA;
   using G2SCopyMask = G2SCopyA;
-
-  // shared memory to register copy
   using s2r_copy_op = SM75_U32x4_LDSM_N;
   using s2r_copy_traits = Copy_Traits<s2r_copy_op>;
   using s2r_copy_atom = Copy_Atom<s2r_copy_traits, T>;
 
   using S2RCopyAtomA = s2r_copy_atom;
   using S2RCopyAtomB = s2r_copy_atom;
-
-  // epilogue: register to global via shared memory
   using SmemLayoutAtomC = decltype(composition(
       Swizzle<2, 3, 3>{}, make_layout(make_shape(Int<kMmaPM>{}, Int<kMmaPN>{}),
                                       make_stride(Int<kMmaPN>{}, Int<1>{}))));
@@ -325,9 +292,26 @@ struct GemmConfig {
 
 torch::Tensor forward_bias(torch::Tensor a, torch::Tensor b,
                            torch::Tensor bias) {
+  TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "A and B must be rank 2");
+  TORCH_CHECK(a.is_cuda() && b.is_cuda() && a.device() == b.device(),
+              "A and B must be on the same CUDA device");
+  TORCH_CHECK(a.numel() > 0 && b.numel() > 0, "GEMM dimensions must be positive");
+  const c10::cuda::CUDAGuard device_guard(a.device());
+  TORCH_CHECK(bias.is_cuda() && bias.device() == a.device(),
+              "bias must be on A's CUDA device");
   const int m = a.size(0);
   const int k = a.size(1);
   const int n = b.size(0);
+  TORCH_CHECK(a.scalar_type() == at::kHalf && b.scalar_type() == at::kHalf &&
+              bias.scalar_type() == at::kHalf, "fp16 GEMM+bias expects half inputs");
+  TORCH_CHECK(a.is_cuda() && a.is_contiguous() && b.is_cuda() && b.is_contiguous() &&
+              bias.is_cuda() && bias.is_contiguous(),
+              "fp16 GEMM+bias expects contiguous CUDA tensors; A (M,K), B (N,K), bias (N)");
+  TORCH_CHECK(b.size(1) == k, "B must be (N,K) with the same K as A, got ", b.sizes());
+  TORCH_CHECK(bias.numel() == n, "bias must have N=", n, " elements, got ", bias.numel());
+  TORCH_CHECK(m % 128 == 0 && n % 192 == 0 && k % 32 == 0,
+              "fp16 GEMM+bias is unpredicated: M%128, N%192 and K%32 are required, got (", m,
+              ",", n, ",", k, ")");
 
   auto c = torch::empty({m, n}, a.options());
 
@@ -337,11 +321,12 @@ torch::Tensor forward_bias(torch::Tensor a, torch::Tensor b,
             (m + gemm_config.kTileM - 1) / gemm_config.kTileM);
   int shm_size = gemm_config.kShmSize;
   auto partition_kernel = gemm_bias_tn<decltype(gemm_config)>;
-  cudaFuncSetAttribute(partition_kernel,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-  partition_kernel<<<grid, block, shm_size>>>(
+  C10_CUDA_CHECK(cudaFuncSetAttribute(partition_kernel,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size));
+  partition_kernel<<<grid, block, shm_size, c10::cuda::getCurrentCUDAStream()>>>(
       (void *)c.data_ptr<at::Half>(), (const void *)a.data_ptr<at::Half>(),
       (const void *)b.data_ptr<at::Half>(),
       (const void *)bias.data_ptr<at::Half>(), m, n, k);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return c;
 }

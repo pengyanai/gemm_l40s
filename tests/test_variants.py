@@ -1,15 +1,4 @@
-"""Cross-cutting gates over the whole variant matrix (fp16 and bf16 together).
-
-bf16-specific gates live in test_bf16.py; this file holds the checks that must hold for
-every config regardless of dtype.
-
-docs/ROADMAP.md P0-2 asks for the warp grid and the two copy thread layouts to become
-template parameters. The failure mode of getting that wrong is silent: a mismatched epilogue
-layout still runs, still returns, still exits 0, and is simply wrong. This file is what makes
-that change safe to attempt -- it holds every config in the matrix to the same derived budget.
-
-Slow: builds the full variant matrix (~4-5 min of nvcc). Run with --run-slow.
-"""
+"""Numerical and resource gates across fp16 and bf16 variants."""
 import os
 
 import pytest

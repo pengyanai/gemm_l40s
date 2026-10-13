@@ -1,20 +1,6 @@
 # tests
 
-## 为什么需要这些
-
-在写这套测试之前，仓库里唯一的检查是 `test.py`：
-
-```python
-print(torch.allclose(o1, o2, rtol=1e-01, atol=1e-01))
-```
-
-三个问题：它只 `print` 从不 `assert`（**退出码恒为 0**，CI 里等于没有）；
-`atol=1e-1` 而数据尺度就是 `0.1`，等于接受 100% 相对误差；
-它构造了 `bias` 却从没调用 bias 路径。
-
-这不是假想的风险。在做 bf16 调优时，`variants3.cu` 里一处 epilogue 线程布局写错，
-`maxerr` 从 `7.81e-03` 变成 `4.06`——**kernel 正常返回，进程退出码 0**，
-是靠人眼扫日志才发现的。这套测试就是为了让那一类错误没法再溜过去。
+测试通过 assert 和非零退出码验收 kernel 精度、布局与 API 契约。
 
 ## 容差是推导出来的，不是拍出来的
 
@@ -57,6 +43,7 @@ M·N ∈ [0.8M, 100M]，三种「输入格式 × 累加器」组合）：
 | [`test_bf16.py`](test_bf16.py) | **bf16** | 是 | **主**：每个 bf16 配置的精度门、配置间互相一致、8-warp 不溢出、零容差 one-hot 布局门 |
 | [`test_fp8.py`](test_fp8.py) | **fp8 e4m3** | 是 | **主**：对量化参考的 kernel 正确性门、量化预算门、scale 生效门、e4m3 饱和门、P2-1 缺口哨兵 |
 | [`test_variants.py`](test_variants.py) | 全部 | 是 | 跨精度的共性：占用率可启动、寄存器溢出必须被设计定律解释 |
+| [`test_b2.py`](test_b2.py) | **fp8 e4m3** | 是 | 融合 epilogue 精度、64/128 routing、padding、CPU buffer 与重叠拒绝 |
 | [`test_contract.py`](test_contract.py) | — | 是 | 形状契约；非整除 shape 的行为被钉住 |
 | [`test_invariants.py`](test_invariants.py) | — | 是 | 确定性、输出不被别名、越界 canary、累加器动态范围 |
 | [`test_no_gpu.py`](test_no_gpu.py) | — | 否 | 容差模型自检；`bench/` 头文件漂移门；README 契约声明 |
@@ -67,9 +54,9 @@ M·N ∈ [0.8M, 100M]，三种「输入格式 × 累加器」组合）：
 
 - sm_80/sm_89 上 bf16 **只有一个** MMA 原子 `SM80_16x8x16_F32BF16BF16F32_TN`，
   永远是 f32 累加。误差形态和 fp16 完全不同，套用 fp16 预算不是放过垃圾就是误杀好 kernel。
-- f32 累加器占的寄存器是 fp16 的两倍。`acc/thread = TM×TN/线程数` 超过 128 就溢出，
-  代价约 2×，而且不查 `cudaFuncAttributes` 根本看不见。
-  8-warp 配置存在的唯一理由就是压在这条线以下（[DESIGN_RULES 定律 2](../docs/DESIGN_RULES.md)）。
+- f32 累加器占的寄存器是 fp16 的两倍。`acc/thread = TM×TN/线程数` 给出累加器预算；实际寄存器和 spill 还依赖 fragments、编译器和生命周期，
+  用 `cudaFuncAttributes` 与 ptxas 输出验证。
+  8-warp 配置用于减少每线程累加器预算（[DESIGN_RULES 定律 2](../docs/DESIGN_RULES.md)）。
 - 改 warp 数会改变 `kMmaPM/kMmaPN`，进而改变 epilogue 的线程布局。**写错是静默的**。
 
 ### 为什么 FP8 要两套门

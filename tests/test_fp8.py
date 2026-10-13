@@ -1,23 +1,4 @@
-"""FP8 gates -- the only path on L40S that goes meaningfully faster than cuBLAS bf16.
-
-Measured on this hardware (docs/BENCHMARK.md): FP8 reaches 365 TFLOPS against 200-245 for
-cuBLAS bf16 and 242 for this repo's best fp16 config, i.e. 1.5-1.75x. That headroom is why
-the CUTLASS submodule was moved to 4.7.1: 3.5.0 has no cute/arch/mma_sm89.hpp at all.
-
-Two surfaces are gated here:
-  * the reference, torch._scaled_mm (CUTLASS sm89 FP8 kernels) -- pins the numerical
-    properties any FP8 GEMM must respect;
-  * the repo's own CuTe kernel, gemm_l40s.ops.matmul_fp8 (gemm_fp8_tn.cuh), held to the
-    same properties plus the tolerance-free layout gates and agreement with the reference.
-
-The central fact about FP8 accuracy: e4m3 has 3 explicit mantissa bits (half-ulp 2^-4 =
-0.0625). Quantising the operands perturbs them ~6% each, which swamps anything the
-accumulator does. So a correct FP8 GEMM must be gated in two separate ways:
-
-  * against a *quantised* fp32 reference (dequantise the same e4m3 values and multiply in
-    fp32) -- this is the kernel-correctness gate and is tight
-  * against full-precision truth -- only meaningful against quantisation_budget()
-"""
+"""FP8 numerical, layout, dispatch and CUDA output contract gates."""
 import csv
 import os
 
@@ -47,14 +28,10 @@ def _quantise(torch, x):
 
 
 @pytest.mark.gpu
+
 @pytest.mark.parametrize("M,N,K", SHAPES)
 def test_fp8_matches_quantised_reference(torch_cuda, scaled_mm, M, N, K):
-    """The kernel-correctness gate: given the e4m3 values it was handed, is the GEMM right?
-
-    Comparing against the dequantised operands removes quantisation from the equation, so
-    what is left is only accumulation error (f32) plus the fp16 output cast -- a tight budget
-    that a real kernel bug cannot hide inside.
-    """
+    """The kernel-correctness gate: given the e4m3 values it was handed, is the GEMM right?"""
     torch = torch_cuda
     torch.manual_seed(0)
     a = torch.randn((M, K), device="cuda", dtype=torch.float16) * 0.1
@@ -79,13 +56,10 @@ def test_fp8_matches_quantised_reference(torch_cuda, scaled_mm, M, N, K):
 
 
 @pytest.mark.gpu
+
 @pytest.mark.parametrize("M,N,K", [(1024, 3072, 3072)])
 def test_fp8_quantisation_error_is_within_the_format(torch_cuda, scaled_mm, M, N, K):
-    """Against full-precision truth, error must sit inside the e4m3 quantisation budget.
-
-    Pins the accuracy cost of choosing FP8 so a regression in scaling (or an accidental
-    e5m2 dispatch, which has one fewer mantissa bit) shows up as a number, not a surprise.
-    """
+    """Against full-precision truth, error must sit inside the e4m3 quantisation budget."""
     torch = torch_cuda
     torch.manual_seed(0)
     a = torch.randn((M, K), device="cuda", dtype=torch.float16) * 0.1
@@ -103,8 +77,6 @@ def test_fp8_quantisation_error_is_within_the_format(torch_cuda, scaled_mm, M, N
                                         b.float().pow(2).mean().sqrt().item())
     assert maxerr < tol, (
         f"FP8 vs full precision: {maxerr:.3e} exceeds e4m3 quantisation budget {tol:.3e}")
-    # and it must genuinely be worse than bf16 -- if it is not, the operands were not
-    # actually quantised and the test is vacuous
     bf_err = ((a.bfloat16().float() @ b.bfloat16().float().T) - truth).abs().max().item()
     assert maxerr > bf_err, (
         f"FP8 error {maxerr:.3e} is not worse than bf16 {bf_err:.3e} -- "
@@ -112,14 +84,9 @@ def test_fp8_quantisation_error_is_within_the_format(torch_cuda, scaled_mm, M, N
 
 
 @pytest.mark.gpu
-def test_fp8_scales_are_applied(torch_cuda, scaled_mm):
-    """scale_a / scale_b must multiply the result exactly.
 
-    Per-tensor scaling is what makes FP8 usable at all: the operands get scaled into e4m3's
-    narrow range and the scale is undone in the epilogue. Dropping or misapplying it gives
-    results that are wrong by a constant factor -- plausible-looking, and invisible to a
-    test that only checks relative shape.
-    """
+def test_fp8_scales_are_applied(torch_cuda, scaled_mm):
+    """scale_a / scale_b must multiply the result exactly."""
     torch = torch_cuda
     torch.manual_seed(0)
     M, N, K = 512, 1536, 1024
@@ -141,17 +108,9 @@ def test_fp8_scales_are_applied(torch_cuda, scaled_mm):
 
 
 @pytest.mark.gpu
+
 def test_fp8_e4m3fn_overflow_poisons_rather_than_saturates(torch_cuda):
-    """e4m3fn has no infinity: `fn` means "finite, NaN only". Overflow becomes NaN.
-
-    This is the practical failure mode of an unscaled FP8 pipeline, and it is worse than it
-    first looks -- a NaN propagates through the GEMM and destroys the whole output row rather
-    than clipping one value. It is also, crucially, *not* silent: the alternative (wrapping
-    to a plausible finite number) would be far more dangerous.
-
-    This is exactly why blockwise scaling exists (docs/ROADMAP.md P2-1): the operands must be
-    brought into e4m3's +-448 window before conversion, per 128x128 block.
-    """
+    """e4m3fn has no infinity: `fn` means "finite, NaN only". Overflow becomes NaN."""
     torch = torch_cuda
     finfo = torch.finfo(torch.float8_e4m3fn)
     assert finfo.max == 448.0, f"unexpected e4m3 max {finfo.max}"
@@ -161,8 +120,6 @@ def test_fp8_e4m3fn_overflow_poisons_rather_than_saturates(torch_cuda):
     assert torch.isnan(v).all(), (
         f"e4m3fn overflow gave {v.tolist()}; expected NaN. If this format ever starts "
         f"saturating instead, the scaling strategy in ROADMAP P2-1 can be relaxed.")
-
-    # in-range values must survive the round trip within one e4m3 ulp
     inr = torch.tensor([448.0, -448.0, 1.0, 0.015625], device="cuda", dtype=torch.float32)
     back = inr.to(torch.float8_e4m3fn).float()
     assert torch.isfinite(back).all(), f"in-range values became non-finite: {back.tolist()}"
@@ -171,6 +128,7 @@ def test_fp8_e4m3fn_overflow_poisons_rather_than_saturates(torch_cuda):
 
 
 @pytest.mark.gpu
+
 def test_fp8_nan_propagates_through_the_gemm(torch_cuda, scaled_mm):
     """A poisoned operand must show up in the output, not be silently dropped to zero."""
     torch = torch_cuda
@@ -188,12 +146,6 @@ def test_fp8_nan_propagates_through_the_gemm(torch_cuda, scaled_mm):
         "an out-of-range operand was silently swallowed instead of poisoning its row"
     assert torch.isfinite(out[4]).all(), "NaN leaked into an unrelated row"
 
-
-
-# --------------------------------------------------------------------------------------
-# The repo's own CuTe FP8 kernel: gemm_l40s.ops.matmul_fp8
-# --------------------------------------------------------------------------------------
-
 CUTE_SHAPES = [(128, 192, 64), (256, 384, 128), (1024, 3072, 3072), (4096, 3072, 3072)]
 
 
@@ -204,10 +156,11 @@ def _q(torch, shape, scale=0.1):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("M,N,K", CUTE_SHAPES)
+
+@pytest.mark.parametrize("M,N,K", CUTE_SHAPES + [(1024, 4096, 4096)] +
+                         [(m, 3072, 3072) for m in [1, 7, 33, 100, 127, 129, 255]])
 def test_cute_fp8_matches_quantised_reference(torch_cuda, matmul_fp8, M, N, K):
-    """Products of e4m3 values are exact in fp32, so the only legitimate error is the
-    final bf16 rounding of the fp32 sum. Gate against the bf16/f32 budget."""
+    """Products of e4m3 values are exact in fp32, so the only legitimate error is the"""
     torch = torch_cuda
     torch.manual_seed(0)
     a8, a_deq = _q(torch, (M, K))
@@ -225,11 +178,12 @@ def test_cute_fp8_matches_quantised_reference(torch_cuda, matmul_fp8, M, N, K):
 
 
 @pytest.mark.gpu
-def test_cute_fp8_one_hot_is_exact(torch_cuda, matmul_fp8):
-    """Tolerance-free layout gate. A[i,:] = e_j  =>  C[i,n] == B[n,j] bitwise: every dot
-    product has one non-zero term, e4m3 values are exactly representable in bf16, scale=1."""
+
+@pytest.mark.parametrize("M,N,K", [(1024, 3072, 3072), (1024, 4096, 4096),
+                                       (7, 3072, 3072), (33, 3072, 3072), (129, 3072, 3072)])
+def test_cute_fp8_one_hot_is_exact(torch_cuda, matmul_fp8, M, N, K):
+    """Tolerance-free layout gate. A[i,:] = e_j  =>  C[i,n] == B[n,j] bitwise: every dot"""
     torch = torch_cuda
-    M, N, K = 1024, 3072, 3072
     j = torch.arange(M, device="cuda") % K
     a = torch.zeros((M, K), device="cuda", dtype=torch.float32)
     a[torch.arange(M, device="cuda"), j] = 1.0
@@ -244,6 +198,7 @@ def test_cute_fp8_one_hot_is_exact(torch_cuda, matmul_fp8):
 
 
 @pytest.mark.gpu
+
 def test_cute_fp8_single_element_placement(torch_cuda, matmul_fp8):
     """One non-zero in A and one in B pins the (M,N) placement of the output."""
     torch = torch_cuda
@@ -261,17 +216,9 @@ def test_cute_fp8_single_element_placement(torch_cuda, matmul_fp8):
 
 
 @pytest.mark.gpu
-def test_cute_fp8_agrees_with_scaled_mm(torch_cuda, matmul_fp8, scaled_mm):
-    """Same quantised inputs, same maths: the two may differ only by fp32 accumulation
-    order, i.e. by at most one bf16 ulp after rounding.
 
-    This gate is deliberately tight because of what it caught: the first version of the
-    kernel accumulated purely in the tensor core, and the sm_89 fp8 tensor core does not
-    accumulate at full fp32 precision (measured ~2^-13 relative per mma step). Against the
-    quantised reference that still sat inside the bf16 budget -- but here it showed as
-    645k / 3.1M outputs differing from torch._scaled_mm, 163k of them by more than an ulp.
-    Promoting partial sums into fp32 registers every kPromoteTiles (gemm_fp8_tn.cuh) is the
-    fix; this test keeps it in place."""
+def test_cute_fp8_agrees_with_scaled_mm(torch_cuda, matmul_fp8, scaled_mm):
+    """Same quantised inputs, same maths: the two may differ only by fp32 accumulation"""
     torch = torch_cuda
     torch.manual_seed(0)
     M, N, K = 1024, 3072, 3072
@@ -281,16 +228,6 @@ def test_cute_fp8_agrees_with_scaled_mm(torch_cuda, matmul_fp8, scaled_mm):
     ours = matmul_fp8(a8, b8).float()
     ref = scaled_mm(a8, b8.T, scale_a=one, scale_b=one, out_dtype=torch.bfloat16).float()
     torch.cuda.synchronize()
-    # Both kernels promote to fp32, but on different intervals (ours every 64 K, CUTLASS every
-    # 128 K), and inside each scratch window the tensor core still accumulates at ~2^-13. So
-    # the two fp32 sums differ by ~1e-4 relative, which flips the bf16 rounding of a few
-    # percent of outputs by exactly one ulp. That is the expected footprint; anything beyond
-    # one ulp is a bug. Near zero the bf16 ulp shrinks below that fp32-level disagreement,
-    # so the per-element allowance gets an absolute floor tied to the output's own scale:
-    # the in-window error random-walks over K/64 windows, measured tail ~3.6e-4 absolute at
-    # rms 0.55 (313 / 3.1M elements over a 1.3e-4 floor), so the floor is 2^-10 * rms.
-    # That is still 4x below one bf16 ulp at the rms itself, and 30x below the raw kernel's
-    # 1.56e-2 disagreement, so the gate keeps its teeth.
     ulp = 2.0 ** (torch.floor(torch.log2(ref.abs().clamp_min(2.0 ** -20))) - 7)   # bf16 ulp of ref
     floor = 2.0 ** -10 * ref.pow(2).mean().sqrt().item()
     allowed = torch.maximum(ulp, torch.full_like(ulp, floor))
@@ -301,13 +238,12 @@ def test_cute_fp8_agrees_with_scaled_mm(torch_cuda, matmul_fp8, scaled_mm):
         f"{n_over} / {ref.numel()} outputs differ from torch._scaled_mm by more than one bf16 ulp "
         f"(max {(d / allowed).max().item():.2f} ulp); {n_any} differ at all. A reduced-precision "
         f"accumulation path (no fp32 promotion?) looks like this.")
-    # a few percent of one-ulp flips is the interval mismatch; tens of percent means the
-    # kernel is not promoting at all (measured: 20.5% differing, 5.2% beyond one ulp, for raw)
     frac = n_any / ref.numel()
     assert frac < 0.10, f"{frac:.1%} of outputs differ; expected a few percent (P2 vs P4 interval)"
 
 
 @pytest.mark.gpu
+
 def test_cute_fp8_per_tensor_scale_is_exact(torch_cuda, matmul_fp8):
     """Power-of-two scales applied in fp32 before the bf16 cast scale the output exactly."""
     torch = torch_cuda
@@ -324,9 +260,9 @@ def test_cute_fp8_per_tensor_scale_is_exact(torch_cuda, matmul_fp8):
 
 
 @pytest.mark.gpu
+
 def test_cute_fp8_per_row_per_col_scales(torch_cuda, matmul_fp8):
-    """scale_a[M] and scale_b[N] (per-token x per-channel, the usual W8A8 scheme) must be
-    applied as an outer product in fp32."""
+    """scale_a[M] and scale_b[N] (per-token x per-channel, the usual W8A8 scheme) must be"""
     torch = torch_cuda
     torch.manual_seed(0)
     M, N, K = 1024, 3072, 3072
@@ -342,12 +278,12 @@ def test_cute_fp8_per_row_per_col_scales(torch_cuda, matmul_fp8):
                            a_deq.pow(2).mean().sqrt().item(), b_deq.pow(2).mean().sqrt().item(),
                            ) * 2.25   # scales up to 1.5 each on both axes
     assert maxerr < tol, f"per-row/col scaling: maxerr {maxerr:.3e} exceeds {tol:.3e}"
-    # and it must actually differ from the unscaled result
     plain = matmul_fp8(a8, b8).float()
     assert (out.float() - plain).abs().max().item() > 0.1
 
 
 @pytest.mark.gpu
+
 def test_cute_fp8_rejects_bad_inputs(torch_cuda, matmul_fp8):
     torch = torch_cuda
     a8, _ = _q(torch, (256, 128))
@@ -363,6 +299,7 @@ def test_cute_fp8_rejects_bad_inputs(torch_cuda, matmul_fp8):
 
 
 @pytest.mark.gpu
+
 def test_cute_fp8_deterministic(torch_cuda, matmul_fp8):
     torch = torch_cuda
     torch.manual_seed(0)
@@ -374,6 +311,7 @@ def test_cute_fp8_deterministic(torch_cuda, matmul_fp8):
 
 
 @pytest.mark.gpu
+
 def test_cute_fp8_all_configs_agree(torch_cuda, fp8_variants):
     """Every FP8 config computes the same maths; they may differ by accumulation order only."""
     torch = torch_cuda
@@ -392,8 +330,6 @@ def test_cute_fp8_all_configs_agree(torch_cuda, fp8_variants):
         if M % tm or N % tn or K % tk or occ == 0:
             continue
         if lmem:
-            # rule 2's "~128 accumulator registers" is relative to the 255-register budget;
-            # __launch_bounds__(threads) shrinks that budget to 65536/threads (128 at 16 warps)
             budget = min(255, 65536 // threads)
             assert accregs > budget - 127, (
                 f"v{v} '{name}' spills {lmem}B with {accregs} accumulator registers under a "
@@ -407,19 +343,9 @@ def test_cute_fp8_all_configs_agree(torch_cuda, fp8_variants):
 
 
 @pytest.mark.gpu
+
 def test_fp8_tensor_core_internal_precision(torch_cuda, matmul_fp8, scaled_mm):
-    """Pin what the sm_89 fp8 tensor core does *inside* one K=32 mma, where no software
-    promotion can help.
-
-    One 64-element dot product: [+256, -256, 2^-6 x 62]. The exact answer is 62/64 = 0.96875,
-    exactly representable in bf16. The +-256 pair cancels, and the small terms sit 2^14 below
-    it. If the mma aligns products to the largest exponent with fewer than ~15 bits, the small
-    terms are lost inside the instruction and the result comes out low.
-
-    Whatever the hardware does, the CuTe kernel and CUTLASS's kernel (torch._scaled_mm) issue
-    the same mma.sync, so they must agree bitwise here. The measured value is printed so the
-    behaviour is on record in the test log rather than in folklore.
-    """
+    """Pin what the sm_89 fp8 tensor core does *inside* one K=32 mma, where no software"""
     torch = torch_cuda
     M, N, K = 128, 192, 64
     a = torch.ones((M, K), device="cuda", dtype=torch.float32)
@@ -438,10 +364,6 @@ def test_fp8_tensor_core_internal_precision(torch_cuda, matmul_fp8, scaled_mm):
     assert torch.equal(ours, ref), "CuTe and CUTLASS disagree on an in-mma cancellation case"
     assert (ours.float() == ours[0, 0].float()).all(), "result should be uniform across the tile"
 
-
-# --------------------------------------------------------------------------------------
-# Blockwise scaling: ops.matmul_fp8_blockwise (1x128 activation groups, 128x128 weight blocks)
-# --------------------------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
 def fp8_blockwise(torch_cuda):
@@ -465,14 +387,10 @@ def _blockwise_ref(torch, a8, sa, b8, sb):
 
 
 @pytest.mark.gpu
+
 @pytest.mark.parametrize("M,N,K", [(128, 384, 128), (1024, 3072, 3072), (4096, 3072, 3072)])
 def test_blockwise_matches_reference(torch_cuda, fp8_blockwise, M, N, K):
-    """End-to-end: quantise with the shipped helpers, gate against the blockwise fp32 reference.
-
-    With per-group scaling the quantised values span e4m3's full range, so the reference is
-    the dequantised blockwise product and the budget is the bf16-output/f32-accumulate one,
-    scaled by the actual rms of the scaled operands.
-    """
+    """End-to-end: quantise with the shipped helpers, gate against the blockwise fp32 reference."""
     torch = torch_cuda
     torch.manual_seed(0)
     ops = fp8_blockwise
@@ -487,7 +405,6 @@ def test_blockwise_matches_reference(torch_cuda, fp8_blockwise, M, N, K):
 
     ref = _blockwise_ref(torch, a8, sa, b8, sb)
     maxerr = (out.float() - ref).abs().max().item()
-    # effective operand scale after dequantisation ~ the original tensors' rms
     tol = tolerance.budget(M, N, K, "bfloat16", "f32",
                            x.float().pow(2).mean().sqrt().item(),
                            w.float().pow(2).mean().sqrt().item())
@@ -495,15 +412,9 @@ def test_blockwise_matches_reference(torch_cuda, fp8_blockwise, M, N, K):
 
 
 @pytest.mark.gpu
-def test_blockwise_scales_are_exact_per_block(torch_cuda, fp8_blockwise):
-    """Tolerance-free: one-hot A rows + power-of-two scales pin every (m, kb, nb) lookup.
 
-    A[i, :] = e_{j(i)} with j(i) sweeping all K blocks; sa and sb are distinct powers of two
-    per (row, block) / (block, block). The expected output is exactly
-    B[n, j] * sa[m, j//128] * sb[n//128, j//128], representable in bf16 bitwise. Any error in
-    the kb computation, the n->n/128 mapping, or the coordinate tensor is a hard mismatch --
-    including off-by-one block indexing that a smooth-scale test would average away.
-    """
+def test_blockwise_scales_are_exact_per_block(torch_cuda, fp8_blockwise):
+    """Tolerance-free: one-hot A rows + power-of-two scales pin every (m, kb, nb) lookup."""
     torch = torch_cuda
     M, N, K = 256, 384, 512                                     # 4 k-blocks, 3 n-blocks
     KB, NB = K // 128, (N + 127) // 128
@@ -528,12 +439,9 @@ def test_blockwise_scales_are_exact_per_block(torch_cuda, fp8_blockwise):
 
 
 @pytest.mark.gpu
-def test_blockwise_agrees_with_per_tensor_when_scales_are_uniform(torch_cuda, fp8_blockwise, matmul_fp8):
-    """All-ones scales must reduce blockwise to the per-tensor kernel exactly.
 
-    Both kernels then compute identical maths with the same 64-K promotion interval, so the
-    outputs must be bitwise equal -- this pins the FMA promotion path against the FADD one.
-    """
+def test_blockwise_agrees_with_per_tensor_when_scales_are_uniform(torch_cuda, fp8_blockwise, matmul_fp8):
+    """All-ones scales must reduce blockwise to the per-tensor kernel exactly."""
     torch = torch_cuda
     torch.manual_seed(0)
     M, N, K = 1024, 3072, 3072
@@ -550,18 +458,9 @@ def test_blockwise_agrees_with_per_tensor_when_scales_are_uniform(torch_cuda, fp
 
 
 @pytest.mark.gpu
-def test_blockwise_quantisation_beats_per_tensor_on_outliers(torch_cuda, fp8_blockwise):
-    """The reason blockwise exists: an outlier only poisons its own 1x128 group.
 
-    Sizing the outlier taught something worth keeping: e4m3 is a *float* format, so a
-    per-tensor scale does NOT crush relative precision until typical values underflow into
-    the subnormal range. With values ~1, that takes amax/448 > 2^-6, i.e. an outlier beyond
-    ~30000 -- a 3000 outlier measured as harmless (per-tensor err 4.78e-2 vs blockwise
-    4.71e-2). At 1e5 the per-tensor path pushes typical values to ~0.0045, deep in e4m3
-    subnormals (1-2 mantissa bits), and group scaling wins by an order of magnitude. So the
-    honest claim is: blockwise protects against *extreme* dynamic range, and this test pins
-    the regime where that is true.
-    """
+def test_blockwise_quantisation_beats_per_tensor_on_outliers(torch_cuda, fp8_blockwise):
+    """The reason blockwise exists: an outlier only poisons its own 1x128 group."""
     torch = torch_cuda
     torch.manual_seed(0)
     ops = fp8_blockwise
@@ -583,10 +482,6 @@ def test_blockwise_quantisation_beats_per_tensor_on_outliers(torch_cuda, fp8_blo
     pt = torch._scaled_mm(a8_pt, b8_pt.T, scale_a=one * s_pt, scale_b=one * s_w,
                           out_dtype=torch.bfloat16).float()
     err_pt = (pt - truth).abs()
-
-    # rows other than the outlier's own: blockwise must be substantially more accurate.
-    # Measured at 1e5: per-tensor 1.64e-1 vs blockwise 4.7e-2 -- 3.5x. The gap is bounded by
-    # K=1024 averaging the per-element subnormal error into the sums, so the gate asks for 3x.
     r_block = err_block[1:].mean().item()
     r_pt = err_pt[1:].mean().item()
     assert r_block * 3 < r_pt, (
@@ -595,6 +490,7 @@ def test_blockwise_quantisation_beats_per_tensor_on_outliers(torch_cuda, fp8_blo
 
 
 @pytest.mark.gpu
+
 def test_blockwise_rejects_bad_inputs(torch_cuda, fp8_blockwise):
     torch = torch_cuda
     ops = fp8_blockwise
@@ -610,48 +506,8 @@ def test_blockwise_rejects_bad_inputs(torch_cuda, fp8_blockwise):
                                  torch.ones((2, 2), device="cuda"))
 
 
-# --------------------------------------------------------------------------------------
-# N % 128 dispatch: the 128x128 tile covers hidden sizes (4096/8192/...) that 192 cannot
-# --------------------------------------------------------------------------------------
-
 @pytest.mark.gpu
-def test_cute_fp8_n4096_matches_quantised_reference(torch_cuda, matmul_fp8):
-    """N=4096 takes the 128x128 tile via dispatch; same derived budget as the 192 path."""
-    torch = torch_cuda
-    torch.manual_seed(0)
-    M, N, K = 1024, 4096, 4096
-    a8, a_deq = _q(torch, (M, K))
-    b8, b_deq = _q(torch, (N, K))
-    out = matmul_fp8(a8, b8)
-    torch.cuda.synchronize()
-    assert out.dtype == torch.bfloat16 and out.shape == (M, N)
-    assert torch.isfinite(out).all()
-    ref = a_deq @ b_deq.T
-    maxerr = (out.float() - ref).abs().max().item()
-    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
-                           a_deq.pow(2).mean().sqrt().item(), b_deq.pow(2).mean().sqrt().item())
-    assert maxerr < tol, f"{M}x{N}x{K}: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
 
-
-@pytest.mark.gpu
-def test_cute_fp8_n4096_one_hot_exact(torch_cuda, matmul_fp8):
-    """Zero-tolerance layout gate on the 128x128 tile path (bitwise, per test_structural style)."""
-    torch = torch_cuda
-    M, N, K = 1024, 4096, 4096
-    j = torch.arange(M, device="cuda") % K
-    a = torch.zeros((M, K), device="cuda", dtype=torch.float32)
-    a[torch.arange(M, device="cuda"), j] = 1.0
-    a8 = a.to(torch.float8_e4m3fn)
-    b8 = torch.randn((N, K), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
-    out = matmul_fp8(a8, b8)
-    torch.cuda.synchronize()
-    expected = b8.float()[:, j].T.contiguous().to(torch.bfloat16)
-    assert torch.equal(out, expected), (
-        f"{(out != expected).sum().item()}/{M * N} elements differ bitwise -- the 128x128 "
-        f"tile's mapping, swizzle or thread layout is wrong")
-
-
-@pytest.mark.gpu
 def test_blockwise_n4096(torch_cuda, fp8_blockwise):
     """Blockwise path through the 128x128 tile: quant helpers end-to-end vs block reference."""
     torch = torch_cuda
@@ -674,13 +530,9 @@ def test_blockwise_n4096(torch_cuda, fp8_blockwise):
 
 
 @pytest.mark.gpu
-def test_dispatch_prefers_192(torch_cuda, matmul_fp8, fp8_variants):
-    """N=3072 divides both 192 and 128; dispatch must take the (faster) 192 tile.
 
-    Proven bitwise: the shipped entry point must equal the explicit 128x192 P2 variant (v1)
-    and, whenever the tiles genuinely differ in accumulation order, differ from the explicit
-    128x128 P2 variant somewhere. Also pins N=4096 to the 128x128 variant bitwise.
-    """
+def test_dispatch_prefers_192(torch_cuda, matmul_fp8, fp8_variants):
+    """N=3072 divides both 192 and 128; dispatch must take the (faster) 192 tile."""
     torch = torch_cuda
     torch.manual_seed(0)
     one = torch.ones(1, device="cuda")
@@ -700,13 +552,9 @@ def test_dispatch_prefers_192(torch_cuda, matmul_fp8, fp8_variants):
 
 
 @pytest.mark.gpu
-def test_still_rejects_odd_n(torch_cuda, matmul_fp8, fp8_blockwise):
-    """N not a multiple of 64 must fail loudly and name the contract.
 
-    The small-M tiles widened the N contract from "192 or 128" to "a multiple of 64", so the
-    old witnesses stopped being invalid: 4160 = 65 * 64 and 320 = 5 * 64 are now both supported.
-    1000 % 64 = 40 and 200 % 64 = 8 still are not.
-    """
+def test_still_rejects_odd_n(torch_cuda, matmul_fp8, fp8_blockwise):
+    """N not a multiple of 64 must fail loudly and name the contract."""
     torch = torch_cuda
     a8, _ = _q(torch, (128, 256))
     for bad_n in (1000, 200):
@@ -719,63 +567,8 @@ def test_still_rejects_odd_n(torch_cuda, matmul_fp8, fp8_blockwise):
                 torch.ones(((bad_n + 127) // 128, 2), device="cuda"))
 
 
-# --------------------------------------------------------------------------------------
-# Arbitrary M (decode): predication + the small-M tile ladder
-# --------------------------------------------------------------------------------------
-#
-# Serving decodes with M = whatever is in the batch (1, 7, 33...). Before predication the
-# contract was M%128, which made those shapes unrepresentable rather than slow. The A-operand
-# G2S copy now zero-fills rows the CTA does not own and the epilogue skips their stores, so M
-# is free; N (%64) and K (%64, or %128 blockwise) keep their contracts.
-
-ODD_M = [1, 7, 33, 100, 127, 129, 255]
-
-
 @pytest.mark.gpu
-@pytest.mark.parametrize("M", ODD_M)
-def test_arbitrary_m_matches_quantised_reference(torch_cuda, matmul_fp8, M):
-    """Any M must be as correct as a tile-aligned one, against the same derived budget."""
-    torch = torch_cuda
-    torch.manual_seed(0)
-    N, K = 3072, 3072
-    a8, a_deq = _q(torch, (M, K))
-    b8, b_deq = _q(torch, (N, K))
-    out = matmul_fp8(a8, b8)
-    torch.cuda.synchronize()
-    assert out.shape == (M, N) and out.dtype == torch.bfloat16
-    assert torch.isfinite(out).all(), f"M={M} produced NaN/Inf"
-    ref = a_deq @ b_deq.T
-    maxerr = (out.float() - ref).abs().max().item()
-    tol = tolerance.budget(M, N, K, "bfloat16", "f32",
-                           a_deq.pow(2).mean().sqrt().item(), b_deq.pow(2).mean().sqrt().item())
-    assert maxerr < tol, f"M={M}: maxerr {maxerr:.3e} exceeds budget {tol:.3e}"
 
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("M", [7, 33, 129])
-def test_arbitrary_m_one_hot_is_exact(torch_cuda, matmul_fp8, M):
-    """Tolerance-free gate on the predicated path.
-
-    A[i,:] = e_j gives a single non-zero term per dot product, exact in fp32 and exactly
-    representable in bf16. Any error in the row predicate, the zero-fill, or the store mask
-    shows up as a bitwise mismatch instead of a number to argue about.
-    """
-    torch = torch_cuda
-    N, K = 3072, 3072
-    j = (torch.arange(M, device="cuda") * 37) % K
-    a = torch.zeros((M, K), device="cuda", dtype=torch.float32)
-    a[torch.arange(M, device="cuda"), j] = 1.0
-    a8 = a.to(torch.float8_e4m3fn)
-    b8 = torch.randn((N, K), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
-    out = matmul_fp8(a8, b8)
-    torch.cuda.synchronize()
-    expected = b8.float()[:, j].T.contiguous().to(torch.bfloat16)
-    assert torch.equal(out, expected), (
-        f"M={M}: {(out != expected).sum().item()}/{M * N} elements differ from an exactly "
-        f"representable result -- M predication or the store mask is wrong")
-
-
-@pytest.mark.gpu
 @pytest.mark.parametrize("M", [1, 33, 255])
 def test_arbitrary_m_blockwise(torch_cuda, fp8_blockwise, M):
     """Blockwise under a partial M tile: the per-row scale lookup must stay in range too."""
@@ -799,20 +592,10 @@ def test_arbitrary_m_blockwise(torch_cuda, fp8_blockwise, M):
 
 
 @pytest.mark.gpu
+
 @pytest.mark.parametrize("M", [1, 33, 127])
 def test_partial_m_tile_writes_nothing_past_row_m(torch_cuda, matmul_fp8, fp8_blockwise, M):
-    """The core risk of predication: a partial tile must not store its padding rows.
-
-    Poisons a block large enough for the output plus a tail and frees it, so the caching
-    allocator can serve the kernel's output from that block; then allocates the tail, which
-    lands immediately after the output. Padding rows carry zero-filled accumulators, so an
-    escaped store turns the poison into zeros.
-
-    Adjacency is asserted, not assumed: if the allocator lays the two tensors out differently
-    the test skips rather than passing vacuously. compute-sanitizer would be the authoritative
-    check but is not installed in the validation container, so this is the strongest bounds
-    evidence available here -- it caught nothing, and it does exercise the real store path.
-    """
+    """The core risk of predication: a partial tile must not store its padding rows."""
     torch = torch_cuda
     torch.manual_seed(0)
     N, K = 3072, 3072
@@ -826,9 +609,6 @@ def test_partial_m_tile_writes_nothing_past_row_m(torch_cuda, matmul_fp8, fp8_bl
     cases = (("per-tensor", lambda: matmul_fp8(a8, b8)),
              ("blockwise", lambda: fp8_blockwise.matmul_fp8_blockwise(a8, b8, sa_bw, sb_bw)))
     for name, fn in cases:
-        # Empty the pool first so the poisoned block is the only one the next allocation can be
-        # served from -- without this the allocator often has a better-fitting cached block and
-        # the check degrades into a skip.
         torch.cuda.empty_cache()
         block = torch.full((M * N + tail,), POISON, device="cuda", dtype=torch.bfloat16)
         base = block.data_ptr()
@@ -846,14 +626,10 @@ def test_partial_m_tile_writes_nothing_past_row_m(torch_cuda, matmul_fp8, fp8_bl
 
 
 @pytest.mark.gpu
+
 @pytest.mark.parametrize("M", [64, 256, 1024])
 def test_tile_ladder_agrees_across_sizes(torch_cuda, matmul_fp8, fp8_variants, M):
-    """The dispatcher may pick different tiles at different M; they must all be correct.
-
-    Compares the shipped path against the explicit 128x192 variant, which is a fixed reference
-    independent of the picker. Tiles differ in accumulation order, so this is a budget check,
-    not a bitwise one -- the bitwise gates live in the one-hot tests.
-    """
+    """The dispatcher may pick different tiles at different M; they must all be correct."""
     torch = torch_cuda
     torch.manual_seed(0)
     N, K = 3072, 3072
@@ -869,16 +645,6 @@ def test_tile_ladder_agrees_across_sizes(torch_cuda, matmul_fp8, fp8_variants, M
     assert d < tol, (
         f"M={M}: dispatched tile disagrees with the 128x192 reference by {d:.3e} "
         f"(budget {tol:.3e})")
-
-
-# --------------------------------------------------------------------------------------
-# Dispatch table. The picked tile is a deterministic function of (M, N) and each candidate's
-# occupancy, so it is asserted directly -- inferring it from timings does not survive the
-# 4-15% clock drift between benchmark rounds (docs/APPENDIX_PITFALLS.md).
-# --------------------------------------------------------------------------------------
-
-# (M, N) -> (kTileM, kTileN, kTileK, kStage). Expectations regenerated from the measured grid
-# in bench/data/grid_sweep.csv; every row below is the fastest tile there unless noted.
 BLOCKWISE_DISPATCH = [
     (16, 4096, (32, 64, 128, 4)),
     (64, 4096, (32, 64, 128, 4)),        # 1.05x off the best tile
@@ -890,8 +656,6 @@ BLOCKWISE_DISPATCH = [
     (128, 3072, (64, 64, 128, 3)),
     (256, 3072, (64, 128, 128, 3)),
     (512, 3072, (64, 192, 128, 3)),
-    # The one shape where kTileK=64 still wins: 128x192 lands on 0.90 waves at N=3072, and at
-    # kTileK=128 it cannot hold three stages (120KB > the 99KB cap) and spills.
     (1024, 3072, (128, 192, 64, 3)),     # 1.04x off
     (4096, 3072, (128, 128, 128, 2)),
 ]
@@ -944,13 +708,7 @@ def _load_grid():
 
 @pytest.mark.parametrize("path,blockwise", [("pt", False), ("bw", True)])
 def test_dispatch_regret_against_recorded_grid(fp8_blockwise, path, blockwise):
-    """Replay every shape in the measured grid and bound how far dispatch can be off.
-
-    This is the test the tile-cost constants were tuned to satisfy, so it is a regression fence,
-    not independent evidence: it fails loudly if a later edit to the cost model, the tile table,
-    or a tile's stage count moves the dispatcher away from the tiles that were measured fastest.
-    The bound is the measured worst case (1.24x on the held-out half) plus room for noise.
-    """
+    """Replay every shape in the measured grid and bound how far dispatch can be off."""
     geom, times = _load_grid()
     regrets, hits, total = [], 0, 0
     for (p, M, N, K), measured in sorted(times.items()):
@@ -973,21 +731,12 @@ def test_dispatch_regret_against_recorded_grid(fp8_blockwise, path, blockwise):
 
 
 def test_blockwise_ktilek_divides_the_scale_block(fp8_blockwise):
-    """Promotion has to land on a scale-block boundary, which the kernel static_asserts.
-
-    Every reachable blockwise tile must therefore have kTileK dividing 128; a tile that does
-    not would silently apply one k-group's scale to another's partial sum.
-    """
+    """Promotion has to land on a scale-block boundary, which the kernel static_asserts."""
     for M in (32, 64, 128, 256, 512, 1024, 4096, 8192):
         for N in (3072, 4096):
             _, _, _, tk, _ = fp8_blockwise.fp8_tile_choice(M, N, blockwise=True)
             assert 128 % tk == 0, f"M={M}, N={N}: kTileK={tk} does not divide the 128-K scale block"
 
-
-# --------------------------------------------------------------------------------------
-# out= : a caller-owned output buffer. Required for CUDA graph capture (the address has to be
-# fixed across replays) and for landing in a serving stack that owns its buffers.
-# --------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("blockwise", [False, True])
 def test_out_matches_allocating_form(torch_cuda, fp8_blockwise, blockwise):
@@ -1029,11 +778,7 @@ def test_out_rejects_wrong_buffer(torch_cuda, fp8_blockwise, bad):
 
 
 def test_out_is_cuda_graph_capturable(torch_cuda, fp8_blockwise):
-    """The reason out= exists: replaying must reuse the same buffer and give the same answer.
-
-    Capture is also what makes the kernel's real cost visible -- eager calls at decode shapes
-    are ~18us of which only 3-8us is GPU work (bench/data/graph_vs_eager.log).
-    """
+    """The reason out= exists: replaying must reuse the same buffer and give the same answer."""
     torch = torch_cuda
     ops = fp8_blockwise
     M, N, K = 64, 1536, 2048
@@ -1060,19 +805,8 @@ def test_out_is_cuda_graph_capturable(torch_cuda, fp8_blockwise):
     assert torch.equal(buf, want), "graph replay disagrees with the eager result"
 
 
-# --------------------------------------------------------------------------------------
-# Grid rasterisation. B is re-read once per row of the CTA grid, which is free while B fits in
-# L2 -- the premise behind "rasterisation does not pay on this card" (APPENDIX_PITFALLS #1) --
-# and expensive when it does not. prefer_m_fast() swaps the axes only in the second case.
-# --------------------------------------------------------------------------------------
-
 def test_m_fast_grid_matches_reference(torch_cuda, fp8_blockwise):
-    """A shape whose B misses L2, so the launcher takes the swapped grid.
-
-    N*K here is 128 MB against a 96 MB L2. Measured 1.70x at this shape and 2.18x on lm_head
-    (bench/data/mfast_grid_ab.log); this test only gates that the swapped mapping still
-    computes the same product.
-    """
+    """A shape whose B misses L2, so the launcher takes the swapped grid."""
     torch = torch_cuda
     torch.manual_seed(0)
     ops = fp8_blockwise
@@ -1097,11 +831,7 @@ def test_m_fast_grid_matches_reference(torch_cuda, fp8_blockwise):
 
 @pytest.mark.parametrize("M,N,K", [(512, 4096, 4096), (256, 2048, 2048)])
 def test_l2_resident_shapes_keep_the_default_grid(torch_cuda, fp8_blockwise, M, N, K):
-    """Shapes whose B fits in L2 must not take the swap: measured 0.91x when forced to.
-
-    Checked through the result rather than the grid, since the mapping is internal -- a wrong
-    swap would still be correct, so this pairs with the timing evidence in the bench log.
-    """
+    """Shapes whose B fits in L2 must not take the swap: measured 0.91x when forced to."""
     torch = torch_cuda
     torch.manual_seed(0)
     ops = fp8_blockwise
@@ -1118,11 +848,6 @@ def test_l2_resident_shapes_keep_the_default_grid(torch_cuda, fp8_blockwise, M, 
                            w.float().pow(2).mean().sqrt().item())
     assert maxerr < tol
 
-
-# --------------------------------------------------------------------------------------
-# Grouped (MoE) path. Contract matches vLLM's fused_moe; the tile height is the caller's
-# alignment block, not the cost model's choice.
-# --------------------------------------------------------------------------------------
 
 def _align_blocks(torch, topk_ids, num_experts, block_m):
     """Minimal moe_align_block_size: sort (token, expert) pairs by expert, pad runs to block."""
@@ -1147,12 +872,7 @@ def _align_blocks(torch, topk_ids, num_experts, block_m):
 
 
 def _moe_reference(torch, ops, a8, sa, b8, sb, slots, experts, block_m):
-    """Gather the rows on the host side, then run each block through the dense kernel.
-
-    Bitwise agreement is the right bar: the grouped and dense paths differ only in how A reaches
-    shared memory, so anything looser would hide exactly the failures this is here to catch.
-    Padding maps to an appended zero row -- float8 has no masked assignment, but it indexes fine.
-    """
+    """Gather the rows on the host side, then run each block through the dense kernel."""
     P, N, K = slots.numel(), b8.shape[1], a8.shape[1]
     T = a8.shape[0]
     a8x = torch.cat([a8.view(torch.uint8),
@@ -1202,14 +922,7 @@ def test_moe_grouped_matches_host_gather(torch_cuda, fp8_blockwise, block_m):
 
 
 def test_smem_cap_is_raised_per_kernel(torch_cuda, fp8_blockwise):
-    """Launching the grouped kernel must not stop a later dense launch from working.
-
-    ensure_smem_cap used to take the kernel as a value argument, which made its once-only static
-    shared by every kernel with the same signature -- and the dense and grouped instantiations
-    have the same signature. Only the first one launched got its dynamic shared memory cap
-    raised; the second exceeded the 48KB default, its launch failed, and its output was left as
-    whatever the allocator had returned. Both orders must work.
-    """
+    """Launching the grouped kernel must not stop a later dense launch from working."""
     torch = torch_cuda
     torch.manual_seed(0)
     ops = fp8_blockwise
@@ -1232,15 +945,8 @@ def test_smem_cap_is_raised_per_kernel(torch_cuda, fp8_blockwise):
         "raised for only one of the two instantiations")
 
 
-# --------------------------------------------------------------------------------------
-# Activation quantisation. The torch composition it replaces materialises two full fp32 copies
-# and reached 8% of peak bandwidth; these must agree with it exactly, not merely closely.
-# --------------------------------------------------------------------------------------
-
 def _torch_quant(torch, x):
-    """Reference for the quantiser. Note the tensor divisor: amax / 448.0 with a python float
-    goes through a reciprocal multiply and is one ulp high on values like 3.125/448, which is
-    enough to shift an e4m3 bucket. The CUDA kernel is the correctly-rounded one."""
+    """Reference for the quantiser. Note the tensor divisor: amax / 448.0 with a python float"""
     m, k = x.shape
     g = x.float().reshape(m, k // 128, 128)
     amax = g.abs().amax(-1).clamp_min(1e-12)
@@ -1248,15 +954,9 @@ def _torch_quant(torch, x):
     return (g / s.unsqueeze(-1)).to(torch.float8_e4m3fn).reshape(m, k), s.contiguous()
 
 
-@pytest.mark.parametrize("M,K", [(1, 128), (128, 256), (1000, 768), (997, 2048)])
+@pytest.mark.parametrize("M,K", [(1, 128), (3, 384), (128, 256), (1000, 768), (997, 2048)])
 def test_quant_activation_matches_torch_bitwise(torch_cuda, fp8_blockwise, M, K):
-    """The CUDA path and the torch fallback are two implementations of one function.
-
-    Anything less than bitwise agreement would drift silently between them, and getting there
-    took a correction in both directions: the kernel first used val * (1/scale), and the torch
-    side divided by a python float, which torch turns into a reciprocal multiply. Both are one
-    ulp off, and with three mantissa bits one ulp moves a value into the next e4m3 bucket.
-    """
+    """The CUDA path and the torch fallback are two implementations of one function."""
     torch = torch_cuda
     torch.manual_seed(0)
     x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
@@ -1270,12 +970,7 @@ def test_quant_activation_matches_torch_bitwise(torch_cuda, fp8_blockwise, M, K)
 
 @pytest.mark.parametrize("M,I", [(128, 256), (1000, 768)])
 def test_silu_mul_quant_matches_reference(torch_cuda, fp8_blockwise, M, I):
-    """SwiGLU fused into the quantiser, against silu*mul in fp32 then quantise.
-
-    The kernel keeps the product in fp32 all the way to e4m3, while the reference rounds through
-    bf16 first, so exact agreement is not the right bar -- one e4m3 ulp is. The kernel is the
-    more accurate of the two.
-    """
+    """SwiGLU fused into the quantiser, against silu*mul in fp32 then quantise."""
     torch = torch_cuda
     torch.manual_seed(0)
     gu = torch.randn((M, 2 * I), device="cuda", dtype=torch.bfloat16)

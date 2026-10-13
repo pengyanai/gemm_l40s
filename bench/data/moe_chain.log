@@ -1,13 +1,13 @@
 [gpu] NVIDIA L40S   E=128 topk=8 H=2048 F=768
-Full MoE chain, CUDA-graph timed. Stages: gate_up | middle(silu+quant) | down | final_layout
+Separate MoE stages (GEMM/layout graph, middle eager); no continuous chain total.
   ours:  gate_up -> silu_mul_quant -> down, all sorted-order; one final scatter to (T,H)
   vllm:  gate_up scatter -> silu_mul_quant -> down scatter (top_k=1) -> moe_sum to (T,H)
 
-     T | ours blk  gate_up   middle     down  scatter  ours tot | vllm gate_up   middle     down      sum  vllm tot   ratio    maxerr
-    16 |       32    398.4     19.8    211.0      5.1     634.4 |        382.1     19.3    190.2      3.8     595.4    1.07x  3.9e-03
-    64 |       32    620.6     19.7    327.6      6.3     974.2 |        602.6     18.8    299.4      4.3     925.1    1.05x  1.2e-01
-   256 |       32    622.5     19.5    327.5     11.1     980.6 |        622.4     18.8    316.7      6.7     964.6    1.02x  2.5e-01
-  1024 |       32    646.6     23.5    367.7     28.3    1066.1 |        658.0     19.4    367.2     14.3    1058.9    1.01x  2.5e-01
-  4096 |      128   1014.9    233.3    639.3    600.4    2487.9 |        889.2    186.4    606.3    231.7    1913.6    1.30x  2.5e-01
+     T | ours blk gate_up middle down scatter | vllm gate_up middle down sum maxerr
+    16 | 32 398.4 19.8 211.0 5.1 | 382.1 19.3 190.2 3.8 3.9e-03
+    64 | 32 620.6 19.7 327.6 6.3 | 602.6 18.8 299.4 4.3 1.2e-01
+   256 | 32 622.5 19.5 327.5 11.1 | 622.4 18.8 316.7 6.7 2.5e-01
+  1024 | 32 646.6 23.5 367.7 28.3 | 658.0 19.4 367.2 14.3 2.5e-01
+  4096 | 128 1014.9 233.3 639.3 600.4 | 889.2 186.4 606.3 231.7 2.5e-01
 
 DONE

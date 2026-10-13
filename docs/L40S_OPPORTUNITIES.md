@@ -71,35 +71,16 @@ warp 组（`bar.sync` 带 barrier id），只同步真正共享 smem stage 的�
 
 ---
 
-### A2. Persistent kernel + Stream-K 调度 ★ 最值得做
+### A2. Persistent 与 Stream-K：分别评估
 
-**机制**：CTA 数固定为 `SM 数 × ctas_per_sm`，每个 CTA 循环领取 tile；Stream-K 进一步把
-"输出 tile"拆成"MAC 迭代区间"均分给所有 CTA，尾波与 K 维不足一次性解决。
+Persistent CTA 循环领取输出 tile，可以改变 tile 交接与缓存复用，但不会在输出 tile 数
+少于 SM 数时自动增加有效并行度。Stream-K 则拆分 K 工作，需跨 CTA 的 partial-sum fixup。
+CUTLASS 的 Ampere Stream-K 调度可作为源码参考；可移植的调度思想不代表直接适配本仓
+per-token 1×128 scales 与 SM89 promotion。
 
-**在 sm_89 上完全成立**：`threadblock_swizzle_streamk.h` 无 arch 门槛。
-
-**为什么这是最高价值的一项**——我们自己的数据就是最强论据：
-
-| wave | 0.11 | 0.23 | 0.45 | 0.90 |
-|---|---|---|---|---|
-| 实测 我们/`_scaled_mm` | 0.63× | 0.71-0.80× | 0.96× | **1.23×** |
-
-wave 数是小 M 性能的**唯一**决定因素（[定律 1](DESIGN_RULES.md)）。而 6 档 tile 表只能
-逼近，不能消除量化——**即使用最小的 32×64 tile，M=1、N=3072 仍只有
-`1 × 48 = 48` CTA / 142 SM = 0.34 wave**，2/3 的机器仍在空转。
-
-**收益估算**：M=1 现为 24.6 us（383 GB/s）。B 矩阵 fp8 9.4 MB；benchmark 循环中 B 常驻 L2，
-L2 带宽量级 ~2 TB/s，故理论下限约 **5 us**。把 wave 从 0.34 拉到 ~0.95，按上表的
-wave→性能曲线外推，**估算可到 12-16 us（1.5-2.0×）**。这是 M≤64 区间最大的一块。
-
-**代价与风险**：
-- Stream-K 需要 fixup workspace（部分 tile 的跨 CTA 归约）。M=1、N=3072 的 fp32 workspace
-  仅 `48 × 3072 × 4 B ≈ 0.6 MB`，**完全落在 L2**，不构成流量问题
-  （这一点已在小 M 基线中确认：HBM roofline 不是约束）。
-- 与本仓的 fp32 promotion（[定律 4](DESIGN_RULES.md)）需要对齐：跨 CTA 归约必须在
-  promotion 之后、scale 之前，否则 blockwise 的 scale 会被重复施加。**这是主要的设计风险**。
-- 可先做 **persistent + 简单 tile scheduler**（不拆 K），拿到消除尾波的那部分，
-  再决定是否上完整 Stream-K。
+只有新的固定工作点或机制证据值得重开此项。不能用 wave 的相关性外推 1.5–2.0× 收益，
+也不能承诺替代所有 tile 菜单。若拆 K，每段必须先完成对应 scale block 的 promotion，
+再归约已经缩放的 FP32 partial sums；scale 不能重复施加。
 
 ---
 
@@ -126,48 +107,25 @@ cuBLAS 结构上给不了这些。下面的流量账区分 **L2 命中**与 **HB
 所以中间激活的往返也多半落在 L2（L2 带宽量级 ~2 TB/s，HBM 864 GB/s）——**用 HBM 带宽算
 省下的时间会高估，两个口径都给出**。
 
-### B1. GEMM + bias + SwiGLU/GELU ★
+### B1. GEMM + SwiGLU：已实现并测量
 
-Llama 系 FFN：`down(silu(gate(x)) * up(x))`。不融合时 gate/up 两个 GEMM 各写一次
-`(M, I)` 中间激活，激活函数再读两次写一次。
+`matmul_fp8_swiglu_act` 共享 A、计算 gate/up 双 B tile，在 FP32 中做 SwiGLU，再输出 FP8
+和 per-128 scales。当前使用 32×128 tile、stage=2；六个测点 cold 为 0.63–0.75×，graph
+为 0.43–0.83×，不支持替换相应两核路径。M=1/32 eager 有正收益，适用条件见
+[BENCHMARK](BENCHMARK.md)。64×128 launch failure 的寄存器原因尚未通过资源报告确认。
 
-**流量账**（hidden=4096、inter=11008、bf16 中间激活，*计算值*）：
+### B2. GEMM 写下一层 FP8 激活：已实现，收益按路径区分
 
-| M | 中间激活 `(M,I)` | 不融合往返 | 融合后 | 省下 | 省下时间 @L2 2TB/s | @HBM 864GB/s |
-|---|---|---|---|---|---|---|
-| 128 | 2.82 MB | 14.09 MB | 2.82 MB | **11.27 MB** | ~5.6 us | ~13.0 us |
+`matmul_fp8_act` 与 `moe_blockwise_gemm_act` 在 epilogue 写 FP8 与 `(rows,N/128)` scales，
+省 BF16 global-memory 一写一读及独立量化 launch。值仍经 FP32→BF16 smem→FP32→FP8，
+当前 amax 来自 FP32 fragment。每 CTA 覆盖完整的 128 列 group，归约不跨 CTA。
 
-对照：本仓 M=128、N=K=3072 的 GEMM 本体 24.1 us。**即按 L2 口径也是 20% 量级的收益**，
-且 M 越大绝对收益越大。
+省流量为 `4·rows·N` 字节；不融合时 BF16 写读和 FP8 写合计约 `5·rows·N`，融合仍需
+约 `rows·N` 的 FP8 写与 scale 写。流量比例不能直接当性能倍率。
 
-**实现**：gate 与 up 是两个独立 GEMM，融合形态是"一个 kernel 算两个 N 方向的 tile，
-epilogue 里直接做 `silu(g) * u`"。本仓的 epilogue 已经演示过所需的全部机制——
-bias 的 stride-0 广播、blockwise 的 scale-in-promotion（[KERNEL_ANATOMY §6.2](KERNEL_ANATOMY.md)）。
-
-**风险**：gate/up 的权重要拼成一个 `(2I, H)` 张量（推理侧常见做法，vLLM 的
-`MergedColumnParallelLinear` 就是这么存的），否则两次 B 取数无法共享 A。
-
----
-
-### B2. GEMM 直接写出下一层要的 fp8 激活 ★★ 收益/代价比最高
-
-**机制**：epilogue 里 fp32 累加器已经在寄存器中，直接量化成 e4m3 写出，省掉
-"写 bf16 → 读 bf16 → 量化 → 写 fp8" 的整趟往返。本仓的 promotion 结构让 per-token
-scale 的 absmax 可以在 epilogue 内顺带求出。
-
-**流量账**（inter=11008，*计算值*）：
-
-| M | 不融合（写bf16+读bf16+写fp8） | 融合后（直接写fp8） | 省下 |
-|---|---|---|---|
-| 128 | 7.05 MB | 1.41 MB | **5.64 MB（4×）** |
-| 1024 | 56.36 MB | 11.27 MB | **45.09 MB（4×）** |
-
-**为什么代价低**：不需要改 mainloop，只改 epilogue；量化所需的 per-token absmax 可用
-warp shuffle 在写出前归约（`(M, K/128)` 的 scale 布局本仓已支持）。
-
-**风险**：absmax 归约要跨 N 方向的整行，而一个 CTA 只持有 `kTileN` 列 → 需要两遍
-（先求 absmax 再量化）或用 atomic + 二次 pass。**这是主要难点**，可先做
-per-tensor scale 版本（scale 由上层预估）绕开。
+Dense 表中 graph 比值均小于 1；grouped 的 T=32/256/2048 cold 为 1.18/1.26/1.38×，
+graph 为 1.24/1.29/1.41×，T=1 三种口径均小于 1。中间张量小于 L2 的测点也有收益，
+不能用容量阈值代替 A/B。完整数据与分配策略限制见 [BENCHMARK](BENCHMARK.md)。
 
 ---
 
@@ -223,12 +181,9 @@ scale 张量 `(40, 16)` 的行块 0-31 / 32-35 / 36-39 同样对齐。
 
 ### B5. GEMM + RMSNorm
 
-**机制**：RMSNorm 需要沿 hidden 维求平方和，而 GEMM 的输出 tile 只覆盖 `kTileN` 列
-——**与 B2 的 absmax 归约是同一个跨 tile 归约难题**，且 RMSNorm 在下一层 GEMM 之前，
-属于"上一个 kernel 的 epilogue + 下一个 kernel 的 prologue"。
-
-**结论**：**不建议单独做**。正确形态是把 RMSNorm 折进 B2 的量化 pass（反正都要
-沿行归约一次），即 "GEMM → epilogue 里 RMSNorm + 量化 → 直接写 fp8"。作为 B2 的扩展。
+RMSNorm 需要整行 hidden 维的平方和，本仓 B2 只在单个 128 列 group 内求 amax，
+两者归约范围不同。将 RMSNorm 融进当前 epilogue 需要新增跨 CTA 归约或后续 pass，
+不能作为 B2 的低成本直接扩展。先在真实链中测 RMSNorm 段占比，再决定是否立项。
 
 ---
 
@@ -309,55 +264,31 @@ A 操作数存储 0.5 B/元素 + 2 bit metadata = **0.75 B/元素**（dense 1.0�
 | TMA / wgmma / cluster / DSMEM | 硬件不存在（sm_90+） | `copy_sm90_tma.hpp` 等的 arch 门 |
 | 用 CUTLASS `barrier.h` 做 warp spec | 整文件 `__CUDA_ARCH__>=900` 门控；其 `try_wait` 也要 sm_90 | `cutlass/arch/barrier.h:43` |
 | 完整 warp specialization | `cp.async` 是每线程操作，producer warp 会成为新瓶颈；收益上界仅 9-17%；NVIDIA 自己在 sm_80 也没做 | 见 A1；`sm80_mma_multistage.hpp` 用同款 `__syncthreads` |
-| L2 group-M rasterization（swizzle） | 实测无收益，大 shape 慢 4-8%——B 本就常驻 96 MB L2，容量冲突不存在 | `round1_full.log` |
+| 对 B 可驻留 L2 的形状套用 group-M rasterization | 既有测点无收益；大权重场景已有 M-fast 例外 | `round1_full.log`、`mfast_grid_ab.log` |
 | 单纯提高占用率 | bf16 128×128 从 4→8 warp 拿到 2 CTA/SM，全 shape 慢 8-12% | `round4_bf16_tuning_c471.log` |
 | 16-warp 配置 | `__launch_bounds__(512)` 把寄存器压到 128/线程，任何 promotion 配置都溢出 | `fp8_sweep.log` |
 | per-atom promotion | 省寄存器但 8 ALU op/mma，实测全 shape 慢于 P2 | `fp8_sweep.log` |
 | 追 HBM roofline 当目标 | B 常驻 L2，cuBLAS 实测 1110 GB/s > 864 HBM 规格；判据应是 wave 数 | `smallm_baseline.log` |
 | 通用 bf16/fp16 GEMM | 最好 0.94-1.05×，仅 wave 对齐点例外 | [POSITIONING](POSITIONING.md) |
-| GEMM+RMSNorm 单独做 | 与 B2 的跨行归约是同一个问题，应合并 | 见 B5 |
+| RMSNorm 直接并入 B2 | 需要整行归约，B2 只有 per-128 group 归约 | 见 B5 |
 
 ---
 
-## E. 行动表（按 收益/代价 排序）
+## E. 当前行动表
 
-| 优先 | 项 | 预期收益 | 代价 | 依赖 | 性质 |
-|---|---|---|---|---|---|
-| 1 | **B2** GEMM 直接写 fp8 激活 | 中间激活流量 **4×** 削减（M=1024 省 45 MB） | 中（epilogue + 跨行 absmax 归约；可先做 per-tensor 版绕开） | 无 | 实测可验证 |
-| 2 | **A2** Persistent + Stream-K | M≤64 **估算 1.5-2.0×**；同时废掉手工 tile 表的维护 | 中高（fixup workspace + 与 promotion/scale 的次序设计） | 无 | 估算 |
-| 3 | **B1** GEMM+bias+SwiGLU | M=128 省 11.3 MB ≈ GEMM 本体的 20%（L2 口径） | 中（需权重预拼 `(2I,H)`） | 无（B2 先做可复用其 epilogue 骨架） | 计算值 |
-| 4 | **B4** QKV 融合投影 | <5%，主要省 2 次 launch | **极低**（调用方拼权重即可，kernel 无改动） | 无 | 顺手做 |
-| 5 | **P3-0** `out=` 参数 | 确定性 canary + serving 缓冲复用 | 低 | 无 | 见 [ROADMAP](ROADMAP.md) |
-| 6 | **A3** epilogue/mainloop 重叠 | 估算 5-10% | 中 | **A2** | 估算 |
-| 7 | **B5** RMSNorm 折进 B2 | 省一趟激活往返 | 低（在 B2 基础上） | **B2** | — |
-| 8 | **C1** L2 persistence | 仅在小模型 / MoE 热专家 / prefill 分块成立 | 低（几行 API） | 无 | 场景受限 |
-| 9 | **C2** 2:4 稀疏 | 理论 2× 算力，但只在 prefill 兑现 | **高**（需剪枝+微调，且要换操作数布局） | 需要已剪枝模型 | 优先级低 |
-| — | **A1** 完整 warp specialization | 上界 9-17%，实际更低 | 高（裸 PTX，无 CUTLASS 支撑） | — | **不建议** |
+| 项 | 状态/边界 | 验证要求 |
+|---|---|---|
+| B2 | dense/grouped 已实现；正收益见 B2 测点 | 同轮 CUDA 两趟对照，分开 eager/graph/cold |
+| SwiGLU epilogue | 已实现；当前 graph/cold 测点负收益 | 新资源或布局改动需固定 tile A/B |
+| QKV 合并 | 已有实测，调用方拼权重 | 复用现有测点，不重新扫轴 |
+| `out=` | FP8 路径已支持 | 固定地址、先 warmup，再 capture |
+| CUTLASS packed FP8 conversion | 独立固定点 A/B 通过，见 BENCHMARK | RNE 字节/scale 精确对照、S2G segment 布局证明 |
+| CuTe gather | 已实现；安全修复后的独立 A/B 通过 | 负 slot 安全地址与 ZFILL、输出/性能 A/B |
+| canonical SW128 layout | 静态等价/数值门通过，性能持平 | 归一化布局等价门，SM89 编译与运行 |
+| epilogue/mainloop 重叠 | 研究候选 | 先量同步/epilogue 成本与寄存器资源 |
+| L2 cache policy | 未有直接旧/新 hint A/B | 同 kernel、同 shape、只改 hint |
+| Persistent/Stream-K | 非自动加速结论 | 新前提成立时再做固定点验证 |
+| 2:4 稀疏 | 需已剪枝模型与专用布局 | 不与稠密数值契约混用 |
 
-### 三项最值得先做的，理由
-
-**1. B2（直接写 fp8 激活）—— 收益/代价比最高。**
-不动 mainloop，只改 epilogue，而 epilogue 所需的全部机制（fp32 累加器在寄存器、
-scale 的 FMA、`(M, K/128)` scale 布局）本仓都已具备。省下的是 **4×** 的中间激活流量，
-且 M 越大绝对收益越大——这正好补上我们在大 M 只与 `_scaled_mm` 打平的短板。
-先做 per-tensor scale 版本可绕开跨行归约，一周内能拿到可测的数字。
-
-**2. A2（Persistent + Stream-K）—— 唯一能根治 wave 量化的手段。**
-我们的全部优势来自 wave 效率，而手工 tile 表只能逼近：M=1 时即使最小的 32×64 tile
-仍只有 0.34 wave。142 = 2×71 的质因子结构决定了**没有任何 tile 划分能整除 SM 数**，
-所以"按工作量均分"比"按 tile 均分"在 L40S 上格外值钱。做完还能删掉 6 档 tile 表的维护负担。
-
-**3. B1（SwiGLU 融合）—— 兑现"epilogue 自主权"这个定位。**
-[POSITIONING](POSITIONING.md) 把"cuBLAS 给不了的融合"列为四大优势之一，但至今只是
-潜力而非实绩。SwiGLU 是 LLM 推理里最标准的融合点，做完这一项，定位文档里那条才算兑现。
-
-> 顺带一提（超出本文档范围，留给后续判断）：上表的收益估算都建立在 benchmark 循环中
-> **权重常驻 L2** 的前提上。若要给出真实 serving 场景的数字，需要一个能冲刷 L2 的
-> 测量模式（每次调用前触碰一块 > 96 MB 的缓冲），届时所有实现的绝对值都会下降，
-> 而**融合类优化（B 组）的相对收益会上升**，因为它们省的是真实的 HBM 往返。
-
-> **2026-09-07 更新（冷 L2 实测后）**：本文档的收益估算建立在权重常驻 L2 的前提上，
-> 该前提现已被 `bench/data/cold_l2.log` 量化。两处需要调整优先级：
-> (1) **blockwise 的 scale load 去重缓存**从「可选优化」升为**必做**——冷态下 blockwise 在
-> 大 shape 反转为 0.79-0.91×，scale 读取不再被 L2 掩盖；
-> (2) **融合类优化（B1/B2）的相对收益上调**——它们省的正是冷态下真实发生的 HBM 往返。
+冷 L2 是缓存受冲刷场景的测量方式，不能等同全部 serving。冷态收益可能上升或下降。
+既有 scale 去重寄存器缓存实验已回退，不应再从冷态表自动推导“必做”。

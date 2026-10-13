@@ -1,20 +1,4 @@
-"""bf16 gates -- the training precision, and the primary target of this repo's tuning work.
-
-The shipped `matmul()` is fp16-only, so bf16 lives in bench/variants3.cu, which is the
-parameterised config docs/ROADMAP.md P0-2 asks for: the warp grid and both copy thread
-layouts are template parameters instead of hard-coded constants.
-
-Why bf16 needs its own gates rather than reusing the fp16 ones:
-
-  * sm_80/sm_89 offer exactly one bf16 MMA atom, SM80_16x8x16_F32BF16BF16F32_TN, so bf16 is
-    always f32-accumulate. Its error profile is nothing like fp16's, and reusing an fp16
-    budget either passes garbage or fails good kernels.
-  * f32 accumulators are twice as many registers as fp16 ones. acc/thread = TM*TN/threads
-    above 128 spills, which costs ~2x and is invisible without checking cudaFuncAttributes.
-    The 8-warp configs exist precisely to stay under that line (docs/DESIGN_RULES.md rule 2).
-  * changing the warp count changes kMmaPM/kMmaPN, which changes the epilogue thread layout.
-    Getting that wrong is silent: measured maxerr 4.06 where correct is 7.8e-3, exit code 0.
-"""
+"""BF16 numerical, layout and resource gates."""
 import pytest
 
 import tolerance

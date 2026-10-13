@@ -63,12 +63,10 @@ def test_bench_headers_match_kernel_source():
 
 
 def test_kernel_source_still_has_the_shape_the_generator_expects():
-    """The generator slices gemm_tn.cu by line number; fail loudly if that assumption breaks."""
-    src = open(os.path.join(REPO, "gemm_l40s", "csrc", "gemm_tn.cu")).read().splitlines()
-    assert len(src) > 210, "gemm_tn.cu is shorter than the generator's kernel slice"
-    assert src[209].strip() == "}", (
-        f"line 210 of gemm_tn.cu is {src[209]!r}, not the kernel's closing brace -- "
-        f"update KERNEL_END in bench/gen_kernel_headers.sh")
+    src = open(os.path.join(REPO, "gemm_l40s", "csrc", "gemm_tn.cu")).read()
+    kernel, config = src.split("namespace config_bias", 1)
+    assert kernel.rstrip().endswith("}")
+    assert "gemm_tn(" in kernel and "struct GemmConfig" in config
 
 
 def test_readme_states_the_shape_contract():

@@ -1,0 +1,15 @@
+{
+  "pytest": {
+    "passed": 160,
+    "skipped": 1
+  },
+  "conversion_byte_diffs": 0,
+  "memcheck_errors": 0,
+  "racecheck_errors": 0,
+  "racecheck_warnings": 0,
+  "binary_sha256": "38417f8a51b99d48fc112aa1fa3956713def973f9c9f39878fa278999a1e967c",
+  "sources": {
+    "gemm_l40s/csrc/gemm_fp8_tn.cuh": "e4bc326c32c055a7f9584e42b7a366565714f0473609718cf50c10230221ac39",
+    "gemm_l40s/csrc/gemm_fp8_tn.cu": "b233395b6f3a885114af7c66889bec1e0d5f09de5c77071b72061b6f68257eb7"
+  }
+}

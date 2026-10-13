@@ -1,0 +1,33 @@
+{
+  "arch": "sm_89",
+  "cutlass_commit": "cb4247394dd82148787aed73e5dc7cef33cbf862",
+  "source_sha256": "e4bc326c32c055a7f9584e42b7a366565714f0473609718cf50c10230221ac39",
+  "stages": {
+    "control_r3": {
+      "sha256": "ee4bb63813f97fc364fbf46321dd959050aa426b98a2555e5ad78a0c14cc4c9b",
+      "patch": "control_r3.patch"
+    },
+    "packed": {
+      "sha256": "2a4c05136f8af0d21a931f529fc286917999f566d0e03860617da3324e3ddf61",
+      "patch": "packed.patch"
+    },
+    "layout": {
+      "sha256": "ec0569076ffc608f458458c7e65a0aa7b0b266e8828f72b36dca5a80100f31c7",
+      "patch": "layout.patch"
+    },
+    "gather": {
+      "sha256": "e4bc326c32c055a7f9584e42b7a366565714f0473609718cf50c10230221ac39"
+    }
+  },
+  "common": {
+    "gemm_l40s/csrc/gemm_fp8_tn.cu": {
+      "sha256": "b233395b6f3a885114af7c66889bec1e0d5f09de5c77071b72061b6f68257eb7"
+    },
+    "gemm_l40s/csrc/fp8_tiles.hpp": {
+      "sha256": "a4175499ec6178e1ac6d115be61d90f563b08d420ab81a570e070b43605d7f8e"
+    },
+    "gemm_l40s/csrc/main.cpp": {
+      "sha256": "9809a6ef04ec1a4050229e4b038d23b38b7a2e407c9ee5f4f24f6c2d3d83451d"
+    }
+  }
+}

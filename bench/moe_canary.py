@@ -36,7 +36,7 @@ GUARD = 1 << 20                        # 4 MB either side of the output
 
 def main():
     ext = cpp_ext.load(name="moe_canary", sources=[os.path.join(HERE, "moe_probe.cu")],
-                       extra_cuda_cflags=["-O2", "-std=c++17", "-DGATHER_DISABLE=0"],
+                       extra_cuda_cflags=["-O2", "-std=c++17"],
                        extra_include_paths=[os.path.join(CUTLASS, "include"),
                                             os.path.join(CUTLASS, "tools", "util", "include")],
                        build_directory=os.path.join(HERE, "build_canary"), verbose=False)

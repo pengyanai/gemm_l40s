@@ -44,8 +44,8 @@ shape 固定时按 [定律 1](DESIGN_RULES.md) 的 wave 量化选 tile，稳定�
 
 ### 4. Epilogue 自主权
 
-GEMM + bias + 激活 + 量化写出一趟做完，是 cuBLAS 给不了的。bias（stride-0 广播）与
-scale-in-promotion（blockwise 的 FMA）已演示了这个模式；真正的融合算子是后续价值所在。
+本仓可自定义 epilogue；bias 广播、scale-in-promotion、B2 和 SwiGLU 已有实现。
+可定制性是实现能力，性能优势由对应形状和执行方式的测量决定。
 
 ## 没有优势的地方
 
@@ -79,11 +79,11 @@ N=K=4096 同样全区间领先（M=1：cuBLAS bf16 59.1us → 我们 23.8us）�
 > 口径：优化前后跨两轮（本轮频率更高），但与 cuBLAS / `_scaled_mm` 的对比是**同轮内**的，
 > 结论以同轮对比为准。
 
-## Serving 真实工况（冷 L2）——优势幸存，但要分路径看
+## 冲刷 L2 场景——按路径看结果
 
 本仓此前所有 benchmark 都在紧循环里反复调用同一组权重，**权重常驻 96 MB L2**
-（证据：cuBLAS 达成 1110 GB/s，超过 864 的 HBM 规格）。真实 serving 里两次调用同一层之间
-隔着整个模型的其它层，权重早被冲出 L2。`bench/bench_cold_l2.py` 在每次计时前写满 160 MB
+（证据：cuBLAS 达成1110 GB/s，超过864的HBM规格）。真实serving的缓存复用
+取决于层序、权重规模和调度。`bench/bench_cold_l2.py` 在每次计时前写满 160 MB
 缓冲区冲刷 L2（冲刷不计入计时），结果 `bench/data/cold_l2.log`：
 
 | shape | 热态优势 | **冷态优势** | blockwise 冷态 |
@@ -94,20 +94,12 @@ N=K=4096 同样全区间领先（M=1：cuBLAS bf16 59.1us → 我们 23.8us）�
 | 1024×4096×4096 | 1.22× | **1.06×** | **0.89×** |
 | 4096×4096×4096 | 1.04× | **1.01×** | **0.79×** |
 
-三条结论：
+这些测点的 per-tensor cold 比值仍为1.01–1.41×，blockwise大形状为0.79–0.91×。
+缓存冲刷改变访存与复用状态；仅凭时间差不能证明具体scale load是因果。已有寄存器
+scale缓存实验负收益并回退，不能从本表自动升级为“必做”。真实serving需测其真实
+层序、batch与缓存复用，cold不构成全部部署的上下界保证。
 
-1. **per-tensor 路径的优势幸存**：全部 shape 仍 ≥1.01×，小/中 M 保住 1.33-1.41×。
-   价值主张在真实工况下成立。
-2. **blockwise 在大 shape 冷态下反转成劣势**（0.79-0.91×）。它每次 promotion 都要读 scale，
-   热态里这些读藏在 L2 中看不出来，冷态下变成真实访存。
-   → [L40S_OPPORTUNITIES](L40S_OPPORTUNITIES.md) 里「scale load 去重缓存」的优先级应上调。
-3. **cold/hot 比值暴露各实现的 L2 依赖度**：M=128 时 cuBLAS 慢 1.73×、`_scaled_mm` 只慢 1.46×，
-   对手相对更抗跌，所以我们的优势在小 M 缩水最多（−14%）。
-
-> 口径：这是「每次调用前 L2 全冷」的极端下界，真实 serving 介于冷热之间（同层的 A 可能还热）。
-> 结论应读作**优势的下界**。
-
-## 契约现状## 契约现状
+## 契约现状
 
 | 维度 | 契约 | 说明 |
 |---|---|---|
@@ -115,18 +107,15 @@ N=K=4096 同样全区间领先（M=1：cuBLAS bf16 59.1us → 我们 23.8us）�
 | N | %64（192/128 是快路径） | 6 档 tile 按 wave 占用率自动分发 |
 | K | %64（blockwise 另需 %128） | |
 
-## 把 niche 坐实还差的事
-1. ~~vLLM Triton blockwise A/B~~ **已完成**（见上）。剩余 gap：**M<128 不支持**（契约 M%128，
-   vLLM 任意 M），且 **M≤512 时 cuBLAS bf16 / `_scaled_mm` 仍最快**。
-   小 M 专项基线定量了这个 gap 并指出它**完全由 wave 数决定**（定律 1）：
+## 当前部署与后续验证
 
-   | wave | 0.11 | 0.23 | 0.45 | 0.90 |
-   |---|---|---|---|---|
-   | 我们 / `_scaled_mm` | 0.63× | 0.71-0.80× | 0.96× | **1.23×** |
+任意正 M 与 N%64 的 FP8 契约、六档 tile 分发、caller-owned `out=` 均已实现；
+N%128 的主流 hidden-size 家族已有专用菜单。部署先确认真实 shape、量化语义与执行方式。
 
-   盈亏平衡在 wave≈0.5，稳赢要 ≥0.9。实测**不是带宽受限而是占用受限**（M 128→512 时
-   FLOP 翻 4 倍而时间只涨 1.5%），所以填满 CTA 直接兑现加速——**已完成，见上表**。
-2. ~~N%128 tile 变体~~ **已完成**：`Fp8Config128`（128×128×64 s3 8w P2，206 regs 无溢出）+
-   `N%192→N%128` 自动分发。N=4096 系实测 vs `_scaled_mm`：M=256 **1.06×**、M=1024 **1.13×**、
-   M=4096 1.03×、M=128 0.90×（同样是小 M 占用不足）。
-2. **N%128 tile 变体**：解锁 4096/5120/8192 hidden-size 家族，niche 才能覆盖主流模型。
+B2 与 SwiGLU epilogue 已实现。grouped B2 在列出的 T=32/256/2048 形状有正收益，
+T=1 为负；dense B2 与 SwiGLU 的 graph 测点均为负。完整三种计时结果见
+[BENCHMARK](BENCHMARK.md)。这些是算子结果，连续 MoE 链和 Qwen3/Qwen3.5 serving
+仍需端到端验证。
+
+API 正确性与 CUTLASS packed conversion/CuTe gather/layout 已完成最终安全验收与固定点 A/B，
+以及真实链的剩余成本；不能由单 GEMM 或分段时间相加推导整链收益。

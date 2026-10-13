@@ -1,0 +1,15 @@
+{
+  "gpu": "NVIDIA L40S",
+  "capability": [
+    8,
+    9
+  ],
+  "torch": "2.8.0+cu126",
+  "cuda": "12.6",
+  "binaries": {
+    "/root/control_r3_safe.so": "7ed7af7dfb526260d29190cce5ff1b56a0e226dd0ef0909277424b14c148202b",
+    "/root/packed_safe.so": "c065214d07fc0a14c83d3357cdcc776d83a1e1207902a6eb7724f8a45541df37",
+    "/root/layout_safe.so": "591d23b894321dfbc898e56fdc8a26a57d1d44098b46556426939ebe757cb4d6",
+    "/root/gather_safe.so": "38417f8a51b99d48fc112aa1fa3956713def973f9c9f39878fa278999a1e967c"
+  }
+}

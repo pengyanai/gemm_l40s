@@ -13,7 +13,7 @@
 | [P1-2](#p1-2-bf16-走-8-warp) | **bf16 走 8 warp** | **bf16** | **0.40-0.58× → 0.94-1.37×** cuBLAS | P0-2 |
 | [P2-1](#p2-1-fp8-blockwise) | **FP8 CuTe kernel（bf16 输出）** — **已落地**，`gemm_fp8_tn.cuh` | **fp8** | **336-392 TFLOPS，`_scaled_mm` 的 1.02-1.62×，cuBLAS bf16 的 1.56-2.40×** | 独立 |
 | [P1-1](#p1-1-tile-分发表) | Tile 分发表 | 全部 | 小 shape **+74%**，大 shape +8~14% | P0-2 |
-| [P2-2](#p2-2-split-k--stream-k) | Split-K / Stream-K | 全部 | 小 M 已由 predication + tile 分发解决（1.13-1.23× 领先）；Stream-K 仍可简化 tile 表 | 可选 |
+| [P2-2](#p2-2-split-k--stream-k) | Split-K / Stream-K | 全部 | 已有predication + tile分发；拆K需新固定点验证，不能承诺替代菜单 | 可选 |
 | [P3-1](#p3-1-bias-epilogue-向量化) | bias epilogue 向量化 | fp16 | ~1.4% | — |
 
 P0-2 之所以是 bf16 和 FP8 的共同前置：两者都必须改 warp 网格
@@ -233,30 +233,17 @@ sub-mode 命名相反（见[附录](APPENDIX_PITFALLS.md)，探针 `bench/probe_
 `M=256` 时 grid 只有 32 个 CTA，L40S 有 142 个 SM → **0.23 wave，78% 的 SM 空转**。
 这时候 tile 怎么调都到不了 42us 以下（cuBLAS 41.8us，本仓最优 41.3us）。
 
-唯一的出路是**把 K 维拆开填满 SM**：
-
-- **Split-K**：K=3072 拆 4 份 → CTA 数 32 → 128，配 `atomicAdd` 或两段 reduce。
-  适合 K 大、M 小的解码场景（ASR / TTS 的 decode 阶段正在这个区间）。
-- **Stream-K**（更好）：CUTLASS 3.x/4.x 内置 `StreamKScheduler`，
-  把工作量按 SM 均分而不是按 tile 切，**一次解决所有 shape 的尾波问题**，
-  不需要 P1-1 的分发表那么多手工候选。
-
-如果要长期维护，直接上 Stream-K 比手写 Split-K 划算。
+拆K可以增加CTA数量，但新增partial-sum归约、流量和launch可能抵消并行度收益。
+既有Split-K/Stream-K负结果只在新工作点或新机制证据下重开，不能承诺所有shape尾波
+自动消失或替代tile菜单。blockwise partial sums先完成对应scale-block promotion再归约。
 
 ---
 
-## P3-0 out= 参数（确定性 canary + serving 缓冲复用）
+## P3-0 out= 参数：已支持
 
-现在 `forward_fp8` / `forward_fp8_blockwise` 内部 `torch::empty` 分配输出，带来两个问题：
-
-1. **写侧越界无法确定性验证**。`tests/test_fp8.py::test_partial_m_tile_writes_nothing_past_row_m`
-   依赖缓存分配器把输出与探针排在同一块里，排不到就 skip（不会假通过，但也不是门）。
-   本容器的 compute-sanitizer 不可用（见[附录](APPENDIX_PITFALLS.md)），所以目前 M predication
-   的写侧正确性依据是：该 canary 在验证轮通过、以及 M=7/33 的逐位 one-hot 门（覆盖读侧）。
-2. **serving 每次调用都分配**。decode 循环里输出形状固定，复用缓冲可省掉分配与潜在同步。
-
-改法：给两个入口加可选 `out` 张量（校验 dtype/shape/contiguous 后直接写入）。
-canary 测试随即变成确定性的——分配大缓冲、取视图作 out、尾部填哨兵、跑完检查尾部。
+FP8 per-tensor、blockwise、grouped与B2/SwiGLU入口已有caller-owned输出。
+正确性门可用大缓冲view和尾部canary验证写侧边界；graph捕获前warmup相应tile，
+输入、scales及输出必须在同一CUDA设备，dtype/shape/contiguous契约由launcher校验。
 
 ## P3-1 bias epilogue 向量化
 
@@ -293,16 +280,16 @@ P0-2 参数化 ┘
 P2-1 FP8 blockwise                 与上面全部独立，可并行推进
                                    目标 365 TFLOPS，接口保持 bf16
 
-P2-2 Stream-K                      M 小的场景多时做；它能替代 P1-1 的手工候选表
+P2-2 Stream-K                      新前提下固定点评估；需partial-sum归约
 P0-1 第二步 predication            需要支持任意 shape 时做
 ```
 
 **唯一的硬依赖是 P0-2**：不先把三处硬编码参数化，P1-1 和 P1-2 的任何改动都可能静默算错。
 
-## P4 Grouped (MoE) blockwise GEMM — 进行中，**gather 路径尚未正确**
+## P4 Grouped (MoE) blockwise GEMM — 已实现，继续验证
 
 生态空白：DeepGEMM 的 masked grouped GEMM 是 Hopper 的；vLLM 把 CUTLASS blockwise 门在 sm90+，
-L40S 一律回落 Triton。这是本仓唯一"别处没有"的方向。
+所评估vLLM版本在L40S使用Triton；本仓提供CUDA实现，适用范围以具体版本和契约为准。
 
 ### 已完成
 
@@ -314,37 +301,12 @@ L40S 一律回落 Triton。这是本仓唯一"别处没有"的方向。
   不是代价模型选的。
 - padding 由 ZFILL 自然处理：A 行为零 ⇒ 输出行**精确为零**，不需要额外掩码。已实测成立。
 
-### 未完成：grouped kernel 越界，破坏相邻显存
+### Grouped 调试结果
 
-**先订正一个错误归因。** 之前把一连串 `cudaErrorInvalidValue` 记成"pod 的 fp8 环境问题"，
-**这是错的——是本 kernel 自己在破坏 CUDA caching allocator。**
-
-判据是调用顺序：
-
-| 顺序 | 先跑的 | 后跑的 |
-|---|---|---|
-| grouped → dense | grouped **正确** | dense 错 |
-| shipped → dense → grouped | 两者都正确 | grouped 输出 `std=nan`，出现 `-3.86e+30` |
-
-**谁先跑谁对，后跑的坏掉** ⇒ grouped 在越界读写。所谓"环境坑"是它的下游症状。
-（`torch.zeros`/`torch.cat` 对 float8 未实现是真的，与此无关。）
-
-同时确认：**探针的 dense 参照本身是对的**（`shipped vs probe-dense` 0/32768 不同）——
-这件事我一路当参照用却从没验过，是这轮才补上的。
-
-### 已经排除的（每条都由实验而非推理排除）
-
-| 假设 | 判据 | 结论 |
-|---|---|---|
-| copy 指令用法错 | 改写成显式 `cp.async` PTX | 排除，逐位相同 |
-| 手写 gather 的地址算错 | `GATHER_DISABLE=1` 改调 dense 的 `copy_if` | **排除**，仍错 |
-| A-scale 行 remap 错 | `GATHER_DISABLE=3` 再关掉 remap | 排除，仍错 |
-| row_cache / expert 偏移错 | `GATHER_DISABLE=7` 三项全关 | **排除**，仍错 |
-| 流水线 / stage 轮转 | K=128（ntile=1，无轮转） | **排除**，单 tile 已错 |
-| 扩展没重建 | `rm -rf` 全量重编 | 排除 |
-
-`GATHER_DISABLE=7` 时 kernel 体与 dense 等价却仍然出错，所以**问题在 kernel 体之外**：
-`launch_gemm_fp8_moe` 的参数、网格，或 `<Config,true>` 这个实例化本身。
+调用顺序曾影响输出，但不能据此证明越界。canary 与三方对照把问题定位到
+`ensure_smem_cap`：按函数类型缓存会让同类型 kernel 实例共用初始化状态。
+kernel 作为非类型模板参数后，各实例独立初始化动态 smem 属性。诊断用
+`GATHER_DISABLE` 等分支已移除；保留 `bench/moe_canary.py` 复现护栏与参照检查。
 
 ### 结论：性能上与 vLLM 打平，**不构成推动理由**
 
@@ -368,22 +330,17 @@ vLLM Triton `fused_moe`（wheel 是 CUDA 13 装不进来，只能提取 kernel �
 数值交叉验证过（最大差 1.19e-7 纯 bf16 末位、真实槽位全部写到、std 一致），
 对比有效，不是对手提前退出。
 
-> ⚠️ **之前报的 1.46-4.42× 是对着「`index_select` + 每专家一次 dense」——没人真跑的基线。**
-> 真实对手 vLLM 的默认配置在 MoE 上是合理的（`BLOCK_SIZE_M` 随 T 从 16 变到 64、
-> `GROUP_SIZE_M=32` 做 L2 复用），不是 dense blockwise 那种"不随 M 变的死默认"。
-> 我把 dense 上的发现直接搬到了 MoE 上没有复核——和 M-fast 那次是同一类前提迁移错误。
-
 ### 还剩下的价值（都不是性能理由）
 
 - **正确性与契约**：与 host-gather 参照逐位相同、padding 精确为零、契约与 `fused_moe` 对齐
 - **是 CUDA 不是 Triton**，对不想依赖 Triton 编译期的部署是个选项
 - **整链只散写一次**（vLLM 每次 GEMM 都散写）——这个差异只有把两次 GEMM 串起来才体现
 
-### 下一步
+### 已实现与待验证
 
-1. **整链对比**（gate_up → SwiGLU+quant → down）而非单次 GEMM：
-   这是唯一还可能出现差异的地方——本仓少一次散写，且量化那步有融合 kernel
-2. 若整链仍打平 → 把 grouped 定位成「CUDA 备选实现」，不再投性能
-3. **dense 路径的对比也要重做**：那里比的同样是未调优的 Triton 默认配置，
-   而按已有实测，补配置能让它拿回 1.30-2.71×
-4. `silu_mul_quant` 的对手也不该是 torch 组合——vLLM 有自己的融合 kernel，要与它比
+B2 与 SwiGLU epilogue 已实现；各自对照为仓内 CUDA 量化/激活 kernel，最终表见
+[BENCHMARK](BENCHMARK.md)。grouped B2 的收益不等于 MoE 整链或 serving 收益。
+`bench_moe_chain.py` 当前分段计时相加，不能作为连续端到端测量；需要同输入连续两臂验证。
+
+正确性与代码清理已实施；CUTLASS packed conversion、CuTe gather 和 canonical
+SW128 layout 已实现，最终安全验收与同安全控制臂固定点 A/B 已完成。上游机制可移植性、数值等价与实际性能分别取证，不凭架构名或单点结果下结论。

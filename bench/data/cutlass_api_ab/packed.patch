@@ -1,0 +1,85 @@
+--- a/gemm_l40s/csrc/gemm_fp8_tn.cuh
++++ b/gemm_l40s/csrc/gemm_fp8_tn.cuh
+@@ -15,2 +14,0 @@
+-#include "cutlass-3.5.0/examples/common/gather_tensor.hpp"
+-#include <cute/atom/mma_traits_sm90_gmma.hpp>
+@@ -22,9 +19,0 @@
+-
+-struct SafeTokenGather {
+-  example::IndexedGather<int> gather;
+-  template <class I>
+-  CUTE_HOST_DEVICE int operator()(I i) const {
+-    const int token = gather(i);
+-    return token < 0 ? 0 : token;
+-  }
+-};
+@@ -49 +38 @@
+-  using CurrentSmemLayoutAtom = decltype(composition(
++  using SmemLayoutAtom = decltype(composition(
+@@ -52,5 +40,0 @@
+-  using CanonicalSw128 = decltype(as_position_independent_swizzle_layout(
+-      cute::SM90::GMMA::Layout_K_SW128_Atom<TIn>{}));
+-  static_assert(kTileK != 128 || std::is_same_v<CurrentSmemLayoutAtom, CanonicalSw128>,
+-                "Canonical SW128 must preserve the existing layout");
+-  using SmemLayoutAtom = std::conditional_t<kTileK == 128, CanonicalSw128, CurrentSmemLayoutAtom>;
+@@ -393,8 +377 @@
+-  auto A = [&] {
+-    if constexpr (kGather) {
+-      return example::make_gather_tensor(
+-          make_gmem_ptr(static_cast<const TIn *>(Aptr)), make_shape(m, k),
+-          make_stride(k, Int<1>{}),
+-          fp8cfg::SafeTokenGather{example::IndexedGather<int>{row_map}});
+-    } else {
+-      return make_tensor(make_gmem_ptr(static_cast<const TIn *>(Aptr)), make_shape(m, k),
++  Tensor A = make_tensor(make_gmem_ptr((const TIn *)Aptr), make_shape(a_rows ? a_rows : m, k),
+@@ -402,2 +378,0 @@
+-    }
+-  }();
+@@ -419,7 +394,2 @@
+-  auto sB2 = [&] {
+-    if constexpr (kSwiglu) {
+-      return make_tensor(make_smem_ptr(Bshm + cute::cosize(SmemLayoutB{})), SmemLayoutB{});
+-    } else {
+-      return sB;
+-    }
+-  }();
++  auto sB2 = conditional_return<kSwiglu>(
++      make_tensor(make_smem_ptr(Bshm + cute::cosize(SmemLayoutB{})), SmemLayoutB{}), sB);
+@@ -429 +399 @@
+-  auto tCrA = thr_mma.partition_fragment_A(sA(_, _, 0));
++  auto tCrA = thr_mma.partition_fragment_A(gA(_, _, 0));
+@@ -480,3 +450,6 @@
+-    const int local_row = get<0>(tAcA(0, mi, 0));
+-    if constexpr (kGather) {
+-      tApA(mi, 0) = row_map[iy * kTileM + local_row] >= 0;
++    tApA(mi, 0) = get<0>(tAcA(0, mi, 0)) < residue_m;
++  }
++  auto copy_a_tile = [&](int src_tile, int dst_stage) {
++    if constexpr (!kGather) {
++      cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, src_tile),
++                    tAsA_copy(_, _, _, dst_stage));
+@@ -484,6 +457,18 @@
+-      tApA(mi, 0) = local_row < residue_m;
+-    }
+-  }
+-  auto copy_a_tile = [&](int src_tile, int dst_stage) {
+-    cute::copy_if(g2s_tiled_copy_a, tApA, tAgA_copy(_, _, _, src_tile),
+-                  tAsA_copy(_, _, _, dst_stage));
++      constexpr int kVec = 16 / sizeof(TIn);
++      constexpr int kThrK = kTileK / kVec;
++      constexpr int kThrM = Config::kThreadNum / kThrK;
++      static_assert(kThrM * kThrK == Config::kThreadNum, "gather G2S must cover the CTA exactly");
++      static_assert(Config::kTileM % kThrM == 0, "gather G2S must cover kTileM exactly");
++      const int lane_k = idx % kThrK, lane_m = idx / kThrK;
++#pragma unroll
++      for (int pass = 0; pass < Config::kTileM / kThrM; ++pass) {
++        const int r = pass * kThrM + lane_m;
++        const int tok = row_map[iy * Config::kTileM + r];
++        const TIn *src = static_cast<const TIn *>(Aptr) + size_t(tok < 0 ? 0 : tok) * size_t(k)
++                         + size_t(src_tile) * kTileK + lane_k * kVec;
++        const int off = SmemLayoutA{}(make_coord(r, lane_k * kVec, dst_stage));
++        const uint32_t dst = cute::cast_smem_ptr_to_uint(Ashm + off);
++        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
++                     ::"r"(dst), "l"(src), "r"(tok >= 0 ? 16 : 0));
++      }
++    }
