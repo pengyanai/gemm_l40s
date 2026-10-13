@@ -196,16 +196,18 @@ def matmul_fp8_act(a, b, scale_a, scale_b, out=None, out_scale=None):
                                            out, out_scale))
 
 
-def moe_blockwise_gemm_act(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, block_m):
+def moe_blockwise_gemm_act(a, b, scale_a, scale_b, sorted_token_ids, expert_ids, block_m,
+                           out=None, out_scale=None):
     """Grouped e4m3 GEMM writing fp8 activations -> (q, scale).
 
     Same contract as moe_blockwise_gemm, but the output is (P, N) e4m3 + (P, N/128) f32
     scales instead of bf16 -- the sorted-order chain (gate_up -> SwiGLU+quant -> down) can
     consume it as the down GEMM's activation directly, removing one bf16 round trip.
     block_m must be one of moe_block_sizes() with a 128-wide tile.
+    Pass out / out_scale (contiguous buffers of the right shape) for CUDA graph capture.
     """
     return tuple(gemm_l40s.forward_fp8_moe_act(a, b, scale_a.contiguous(), scale_b.contiguous(),
-                                               sorted_token_ids, expert_ids))
+                                               sorted_token_ids, expert_ids, out, out_scale))
 
 
 def moe_block_sizes():

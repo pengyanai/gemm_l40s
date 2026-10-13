@@ -194,7 +194,9 @@ std::vector<torch::Tensor> forward_fp8_act(torch::Tensor a, torch::Tensor b, tor
 
 std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b, torch::Tensor scale_a,
                                                torch::Tensor scale_b, torch::Tensor sorted_token_ids,
-                                               torch::Tensor expert_ids) {
+                                               torch::Tensor expert_ids,
+                                               std::optional<torch::Tensor> act_out,
+                                               std::optional<torch::Tensor> scale_out) {
   const int64_t p = sorted_token_ids.size(0), n = b.size(1);
   int best = -1;
   const int sm = sm_count();
@@ -212,8 +214,12 @@ std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b,
 #undef X
   TORCH_CHECK(best >= 0, "gemm_fp8_moe_act: no 128-wide tile divides N=", n,
               " (B2 needs N%128==0); got ", n);
-  auto act = torch::empty({p, n}, a.options().dtype(torch::kFloat8_e4m3fn));
-  auto act_scale = torch::empty({p, n / 128}, a.options().dtype(torch::kFloat));
+  auto act = act_out.has_value()
+                 ? *act_out
+                 : torch::empty({p, n}, a.options().dtype(torch::kFloat8_e4m3fn));
+  auto act_scale = scale_out.has_value()
+                       ? *scale_out
+                       : torch::empty({p, n / 128}, a.options().dtype(torch::kFloat));
   switch (best) {
 #define X(id, alias, TM, TN)                                                             \
   case id:                                                                               \
