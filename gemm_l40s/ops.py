@@ -4,7 +4,8 @@ import torch
 from torch.utils.cpp_extension import load
 
 __all__ = ["matmul", "matmul_fp8", "matmul_fp8_blockwise", "quant_fp8_activation",
-           "quant_fp8_weight", "matmul_fp8_act", "moe_blockwise_gemm_act"]
+           "quant_fp8_weight", "matmul_fp8_act", "moe_blockwise_gemm_act",
+           "matmul_fp8_swiglu_act"]
 
 REMOVE_NVCC_FLAGS = [
     "-D__CUDA_NO_HALF_OPERATORS__",
@@ -208,6 +209,19 @@ def moe_blockwise_gemm_act(a, b, scale_a, scale_b, sorted_token_ids, expert_ids,
     """
     return tuple(gemm_l40s.forward_fp8_moe_act(a, b, scale_a.contiguous(), scale_b.contiguous(),
                                                sorted_token_ids, expert_ids, out, out_scale))
+
+
+def matmul_fp8_swiglu_act(a, b, scale_a, scale_b, out=None, out_scale=None):
+    """e4m3 GEMM with fused SwiGLU, writing fp8 activation + per-128-group scales -> (q, scale).
+
+    b is the fused gate_up projection (2F, K) -- gate rows [0,F), up rows [F,2F). The epilogue
+    computes silu(gate)*up in fp32 from the dual accumulators, then quantises per 128-group:
+    no bf16 round trip, no precision loss to a pre-nonlinearity fp8 cast.
+    Returns q (M, F) e4m3 + scale (M, F/128) -- the MoE chain's activation for the down GEMM.
+    Contract: K%128, F%128 (128-wide groups). Pass out/out_scale for CUDA graph capture.
+    """
+    return tuple(gemm_l40s.forward_fp8_swiglu_act(a, b, scale_a.contiguous(),
+                                                 scale_b.contiguous(), out, out_scale))
 
 
 def moe_block_sizes():

@@ -234,7 +234,46 @@ std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b,
   return {act, act_scale};
 }
 
-// Which tile would dispatch choose? The choice is a deterministic integer, so exposing it lets
+// ---- B2 + SwiGLU fused entry: w1 = [2F, K] gate_up projection, output (M, F) fp8 activation ----
+std::vector<torch::Tensor> forward_fp8_swiglu_act(torch::Tensor a, torch::Tensor b,
+                                                  torch::Tensor scale_a, torch::Tensor scale_b,
+                                                  std::optional<torch::Tensor> act_out,
+                                                  std::optional<torch::Tensor> scale_out) {
+  const int m = static_cast<int>(a.size(0));
+  const int n_full = static_cast<int>(b.size(0));  // B = [2F, K]
+  const int n = n_full / 2;                        // output F
+  int best = -1;
+  const int sm = sm_count();
+  double best_cost = 0.0;
+#define X(id, alias, TM, TN)                                                             \
+  if (n_full % (TN) == 0) {                                                               \
+    const double c = tile_cost(m, n, TM, TN, alias::kTileK, sm, true);                    \
+    if (best < 0 || c < best_cost) {                                                      \
+      best = (id);                                                                        \
+      best_cost = c;                                                                      \
+    }                                                                                     \
+  }
+  FP8_SWIGLU_TILES(X)
+#undef X
+  TORCH_CHECK(best >= 0, "gemm_fp8_swiglu_act: no tile divides 2F=", n_full,
+              " (need F%", 128, "==0)");
+  auto act = act_out.has_value() ? *act_out
+                                 : torch::empty({m, n}, a.options().dtype(torch::kFloat8_e4m3fn));
+  auto act_scale = scale_out.has_value()
+                       ? *scale_out
+                       : torch::empty({m, n / 128}, a.options().dtype(torch::kFloat));
+  switch (best) {
+#define X(id, alias, TM, TN)                                                             \
+  case id:                                                                               \
+    launch_gemm_fp8_swiglu_act<alias>(act, act_scale, a, b, scale_a, scale_b);           \
+    break;
+    FP8_SWIGLU_TILES(X)
+#undef X
+    default:
+      reject_n(n);
+  }
+  return {act, act_scale};
+}
 // tests pin the dispatch table directly instead of inferring it from timings -- an inference
 // that does not survive the 4-15% run-to-run drift between benchmark rounds.
 // Returns {id, kTileM, kTileN, kTileK, kStage}.

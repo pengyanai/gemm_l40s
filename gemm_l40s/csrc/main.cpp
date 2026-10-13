@@ -24,6 +24,10 @@ std::vector<torch::Tensor> forward_fp8_moe_act(torch::Tensor a, torch::Tensor b,
                                                torch::Tensor expert_ids,
                                                std::optional<torch::Tensor> act_out,
                                                std::optional<torch::Tensor> scale_out);
+std::vector<torch::Tensor> forward_fp8_swiglu_act(torch::Tensor a, torch::Tensor b,
+                                                  torch::Tensor scale_a, torch::Tensor scale_b,
+                                                  std::optional<torch::Tensor> act_out,
+                                                  std::optional<torch::Tensor> scale_out);
 std::vector<int64_t> fp8_moe_block_sizes();
 std::vector<torch::Tensor> quant_act_bf16(torch::Tensor x);
 std::vector<torch::Tensor> silu_mul_quant_bf16(torch::Tensor gu);
@@ -51,6 +55,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "grouped e4m3 GEMM writing fp8 activations + per-128-group scales (B2)",
         py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),
         py::arg("sorted_token_ids"), py::arg("expert_ids"),
+        py::arg("act_out") = std::nullopt, py::arg("scale_out") = std::nullopt);
+  m.def("forward_fp8_swiglu_act", torch::wrap_pybind_function(forward_fp8_swiglu_act),
+        "e4m3 GEMM with fused SwiGLU (w1=[2F,K]) writing fp8 activation + per-128-group scales",
+        py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),
         py::arg("act_out") = std::nullopt, py::arg("scale_out") = std::nullopt);
   m.def("fp8_moe_block_sizes", torch::wrap_pybind_function(fp8_moe_block_sizes),
         "flat (block_m, kTileN) pairs the grouped path supports");

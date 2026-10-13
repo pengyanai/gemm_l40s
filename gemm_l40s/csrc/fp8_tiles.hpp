@@ -83,11 +83,15 @@ using Fp8BwTile32x64 = fp8cfg::GemmConfig<32, 64, 128, 4, 2, 2, 4, cute::bfloat1
   X(1, Fp8BwTile128x128, 128, 128)         \
   X(3, Fp8BwTile64x128, 64, 128)
 
-// SwiGLU fused into the GEMM epilogue: one B tile covers gate (first half) + up (second half)
-// of the fused w1 = [2F, K] projection, so a single A read feeds both and the epilogue computes
-// silu(gate)*up before quantising to fp8 (the fp32 accumulator is preserved -- no precision
-// loss from quantising before the nonlinearity). kTileN = 2 * 128 = 256.
-using Fp8SwigluTile64x256 = fp8cfg::GemmConfig<64, 256, 128, 2, 2, 4, 4, cute::bfloat16_t, 1>;
+// SwiGLU fused into the GEMM epilogue: gate and up are two kTileN-wide B tiles of the fused
+// w1 = [2F, K] projection (gate rows [0,F), up rows [F,2F)) sharing one A tile. The epilogue
+// computes silu(gate)*up from the dual fp32 accumulators before quantising to fp8 (no precision
+// loss from casting before the nonlinearity). kTileN = 128 per tile.
+//
+// kStage=2, not the blockwise kStage=3: the up tile stages a SECOND B block in dynamic smem, so
+// the pipeline needs A + 2x B. kStage=3 would be 24 + 48 + 48 = 120 KB over sm_89's 99 KB cap;
+// kStage=2 is 16 + 32 + 32 = 80 KB and still promotes once per 128-K scale block.
+using Fp8SwigluTile64x128 = fp8cfg::GemmConfig<64, 128, 128, 2, 2, 4, 4, cute::bfloat16_t, 1>;
 
 #define FP8_SWIGLU_TILES(X)                \
-  X(0, Fp8SwigluTile64x256, 64, 256)
+  X(0, Fp8SwigluTile64x128, 64, 128)

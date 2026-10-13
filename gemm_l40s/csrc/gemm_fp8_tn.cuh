@@ -183,8 +183,11 @@ struct GemmConfig {
 
   static constexpr int kShmBytesAB =
       (cute::cosize(SmemLayoutA{}) + cute::cosize(SmemLayoutB{})) * sizeof(TIn);
+  static constexpr int kShmBytesAB2 =
+      (cute::cosize(SmemLayoutA{}) + 2 * cute::cosize(SmemLayoutB{})) * sizeof(TIn);
   static constexpr int kShmBytesC = cute::cosize(SmemLayoutC{}) * sizeof(TOut);
   static constexpr int kShmSize = kShmBytesAB > kShmBytesC ? kShmBytesAB : kShmBytesC;
+  static constexpr int kShmSize2 = kShmBytesAB2 > kShmBytesC ? kShmBytesAB2 : kShmBytesC;
   static constexpr int kStageBytesA = cute::cosize(SmemLayoutA{}) / kStage * sizeof(TIn);
 };
 
@@ -503,10 +506,14 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   Tensor D = make_tensor(make_gmem_ptr((TOut *)Dptr), make_shape(m, n), make_stride(n, Int<1>{}));
 
   Tensor gA = local_tile(A, make_tile(Int<kTileM>{}, Int<kTileK>{}), make_coord(iy, _));
-  // kSwiglu: one B tile covers gate + up (Config::kTileN columns) feeding half as many outputs.
-  constexpr int kBCols = Config::kTileN;
-  constexpr int kOutN = kSwiglu ? Config::kTileN / 2 : Config::kTileN;
-  Tensor gB = local_tile(B, make_tile(Int<kBCols>{}, Int<kTileK>{}), make_coord(ix, _));
+  // kSwiglu: the fused w1 = [2F, K] is consumed as two kTileN-wide B tiles -- gate rows
+  // [0, F) and up rows [F, 2F) -- sharing one A tile, so the epilogue can compute
+  // silu(gate)*up in fp32 before quantising. Output width equals one tile width.
+  constexpr int kOutN = Config::kTileN;
+  Tensor gB = local_tile(B, make_tile(Int<kOutN>{}, Int<kTileK>{}), make_coord(ix, _));
+  // up rows of w1 = [2F, K] start at output width n (= F) into the B rows.
+  Tensor gB2 = local_tile(B, make_tile(Int<kOutN>{}, Int<kTileK>{}),
+                          make_coord(ix + (kSwiglu ? n / kOutN : 0), _));
   Tensor gD = local_tile(D, make_tile(Int<kTileM>{}, Int<kOutN>{}), make_coord(iy, ix));
 
   // global (m, n) coordinate of every accumulator element, as index arithmetic (no registers)
@@ -515,16 +522,23 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
 
   auto sA = make_tensor(make_smem_ptr(Ashm), SmemLayoutA{});
   auto sB = make_tensor(make_smem_ptr(Bshm), SmemLayoutB{});
+  // SwiGLU up B staged after the gate B block in the same dynamic-smem region.
+  auto sB2 = make_tensor(make_smem_ptr(Bshm + cute::cosize(SmemLayoutB{})), SmemLayoutB{});
 
   TiledMMA tiled_mma;
   auto thr_mma = tiled_mma.get_slice(idx);
   auto tCrA = thr_mma.partition_fragment_A(gA(_, _, 0));
   auto tCrB = thr_mma.partition_fragment_B(gB(_, _, 0));
+  auto tCrB2 = thr_mma.partition_fragment_B(gB2(_, _, 0));
   auto tCrD = thr_mma.partition_fragment_C(gD);            // final fp32 accumulator
+  auto tCrD2 = thr_mma.partition_fragment_C(gD);           // SwiGLU up final accumulator
   auto tCrAcc = thr_mma.partition_fragment_C(gD);          // tensor-core scratch (rule 4)
+  auto tCrAcc2 = thr_mma.partition_fragment_C(gD);         // SwiGLU up accumulator
   auto tCcD = thr_mma.partition_C(gcD);                    // (m, n) coordinate per element
   clear(tCrD);
+  clear(tCrD2);
   clear(tCrAcc);
+  clear(tCrAcc2);
 
   auto s2r_tiled_copy_a = make_tiled_copy_A(S2RCopyAtomA{}, tiled_mma);
   auto s2r_thr_copy_a = s2r_tiled_copy_a.get_slice(idx);
@@ -535,6 +549,8 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto s2r_thr_copy_b = s2r_tiled_copy_b.get_slice(idx);
   auto tBsB = s2r_thr_copy_b.partition_S(sB);
   auto tCrB_view = s2r_thr_copy_b.retile_D(tCrB);
+  auto tCrB2_view = s2r_thr_copy_b.retile_D(tCrB2);
+  auto tBsB2 = s2r_thr_copy_b.partition_S(sB2);
 
   G2SCopyA g2s_tiled_copy_a;
   auto g2s_thr_copy_a = g2s_tiled_copy_a.get_slice(idx);
@@ -545,6 +561,9 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   auto g2s_thr_copy_b = g2s_tiled_copy_b.get_slice(idx);
   auto tBgB_copy = g2s_thr_copy_b.partition_S(gB);
   auto tBsB_copy = g2s_thr_copy_b.partition_D(sB);
+  // SwiGLU: the up tile uses the second smem block (sB2) staged alongside.
+  auto tBgB2_copy = g2s_thr_copy_b.partition_S(gB2);
+  auto tBsB2_copy = g2s_thr_copy_b.partition_D(sB2);
 
   // M-bound predicate for A (see gemm_fp8_tn): ZFILL zeroes the rows this CTA does not own.
   Tensor cA = make_identity_tensor(make_shape(Int<kTileM>{}, Int<kTileK>{}));
@@ -608,6 +627,9 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   for (int istage = 0; istage < kStage - 1; ++istage) {
     copy_a_tile(istage, istage);
     cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, istage), tBsB_copy(_, _, _, istage));
+    if constexpr (kSwiglu) {
+      cute::copy(g2s_tiled_copy_b, tBgB2_copy(_, _, _, istage), tBsB2_copy(_, _, _, istage));
+    }
     cp_async_fence();
     ++itile_to_read;
     ++ismem_write;
@@ -618,6 +640,9 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
   int ik = 0;
   cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik, ismem_read), tCrA_view(_, _, ik));
   cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik, ismem_read), tCrB_view(_, _, ik));
+  if constexpr (kSwiglu) {
+    cute::copy(s2r_tiled_copy_b, tBsB2(_, _, ik, ismem_read), tCrB2_view(_, _, ik));
+  }
 
   int ntile = k / kTileK;
 #pragma unroll 1
@@ -633,16 +658,25 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
       }
       cute::copy(s2r_tiled_copy_a, tAsA(_, _, ik_next, ismem_read), tCrA_view(_, _, ik_next));
       cute::copy(s2r_tiled_copy_b, tBsB(_, _, ik_next, ismem_read), tCrB_view(_, _, ik_next));
+      if constexpr (kSwiglu) {
+        cute::copy(s2r_tiled_copy_b, tBsB2(_, _, ik_next, ismem_read), tCrB2_view(_, _, ik_next));
+      }
       if (ik == 0) {
         if (itile_to_read < ntile) {
           copy_a_tile(itile_to_read, ismem_write);
           cute::copy(g2s_tiled_copy_b, tBgB_copy(_, _, _, itile_to_read), tBsB_copy(_, _, _, ismem_write));
+          if constexpr (kSwiglu) {
+            cute::copy(g2s_tiled_copy_b, tBgB2_copy(_, _, _, itile_to_read), tBsB2_copy(_, _, _, ismem_write));
+          }
           ++itile_to_read;
           ismem_write = (ismem_write + 1) % kStage;
         }
         cp_async_fence();
       }
       cute::gemm(tiled_mma, tCrAcc, tCrA(_, _, ik), tCrB(_, _, ik), tCrAcc);
+      if constexpr (kSwiglu) {
+        cute::gemm(tiled_mma, tCrAcc2, tCrA(_, _, ik), tCrB2(_, _, ik), tCrAcc2);
+      }
     }
     // promote this k-tile's partial sums with the enclosing 128-K block's scales (FMA)
     {
@@ -666,6 +700,19 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
         tCrD(i) = fmaf(tCrAcc(i), s, tCrD(i));
       }
       clear(tCrAcc);
+      if constexpr (kSwiglu) {
+        // up rows of w1 are the second F columns, so their weight-scale row block starts at
+        // n/128 (n = F); get<1>(tCcD) is the GLOBAL output column in [ix*kOutN, (ix+1)*kOutN).
+        const int up_off = n;
+#pragma unroll
+        for (int i = 0; i < size(tCrD); ++i) {
+          const int mr = get<0>(tCcD(i)) < m_last ? get<0>(tCcD(i)) : m_last;
+          const float s = __ldg(sa_kb + mr * kb_stride) *
+                          __ldg(sb_kb + ((up_off + get<1>(tCcD(i))) / kScaleBlk) * kb_stride);
+          tCrD2(i) = fmaf(tCrAcc2(i), s, tCrD2(i));
+        }
+        clear(tCrAcc2);
+      }
     }
   }
 
@@ -705,6 +752,16 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
       for (int r = 0; r < Config::kTileM; ++r) row_amax[r] = 0.0f;
     }
     __syncthreads();
+    // kSwiglu: overwrite tCrD with silu(gate)*up in fp32 (gate = tCrD, up = tCrD2, same
+    // fragment layout). Everything downstream (reduction, R2S, quantise) then operates on the
+    // fused activation without loss to a pre-nonlinearity fp8 cast.
+    if constexpr (kSwiglu) {
+#pragma unroll
+      for (int i = 0; i < size(tCrD); ++i) {
+        const float g = tCrD(i), u = tCrD2(i);
+        tCrD(i) = (g / (1.0f + __expf(-g))) * u;
+      }
+    }
     // per-row local max across this thread's elements, keyed by the local row index
     const int row_base = iy * Config::kTileM;
 #pragma unroll
@@ -859,10 +916,14 @@ gemm_fp8_blockwise_tn(void *Dptr, const void *Aptr, const void *Bptr,
 //
 // Calling cudaFuncSetAttribute on every launch is not the fix: it is a real driver call and at
 // decode sizes it measured +96% end to end (docs/APPENDIX_PITFALLS.md).
-template <typename Config, auto Kern>
+//
+// kShmBytes lets kSwiglu instantiations raise the cap for A + 2x B (their second smem block
+// sB2 sits past the single-B budget the ordinary instantiations size with); the default is
+// Config::kShmSize, the single-B figure.
+template <typename Config, auto Kern, int kShmBytes = Config::kShmSize>
 inline void ensure_smem_cap() {
   static const bool once = [] {
-    cudaFuncSetAttribute(Kern, cudaFuncAttributeMaxDynamicSharedMemorySize, Config::kShmSize);
+    cudaFuncSetAttribute(Kern, cudaFuncAttributeMaxDynamicSharedMemorySize, kShmBytes);
     return true;
   }();
   (void)once;
@@ -1064,6 +1125,47 @@ inline void launch_gemm_fp8_act(torch::Tensor &act, torch::Tensor &act_scale,
                                        : prefer_m_fast(m, n, k, Config::kTileM, Config::kTileN);
   dim3 grid(m_fast ? m_blocks : n_blocks, m_fast ? n_blocks : m_blocks);
   kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize, c10::cuda::getCurrentCUDAStream()>>>(
+      /*Dptr=*/nullptr, a.data_ptr(), b.data_ptr(), scale_a.data_ptr<float>(),
+      scale_b.data_ptr<float>(), m, n, k, m_fast,
+      /*row_map=*/nullptr, /*expert_ids=*/nullptr, /*a_rows=*/m,
+      act.data_ptr(), act_scale.data_ptr<float>(), ng);
+}
+
+// ---- B2 + SwiGLU: fused w1 = [2F, K], epilogue computes silu(gate)*up then quantises fp8 ----
+// B (the fused gate_up projection) is [2F, K]; the output is (M, F) -- half the B width.
+// Each CTA computes gate + up for one output tile (dual B smem + dual accumulator), so the
+// epilogue has both pre-activations in fp32 and never casts before the nonlinearity.
+template <typename Config>
+inline void launch_gemm_fp8_swiglu_act(torch::Tensor &act, torch::Tensor &act_scale,
+                                       const torch::Tensor &a, const torch::Tensor &b,
+                                       const torch::Tensor &scale_a, const torch::Tensor &scale_b) {
+  const int m = a.size(0), k = a.size(1), n = b.size(0) / 2;   // output F = B rows / 2
+  const int n_full = b.size(0);                                 // B = [2F, K]
+  TORCH_CHECK(a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn,
+              "gemm_fp8_swiglu_act expects float8_e4m3fn inputs");
+  TORCH_CHECK(a.is_cuda() && a.is_contiguous() && b.is_cuda() && b.is_contiguous(),
+              "gemm_fp8_swiglu_act expects contiguous CUDA tensors; A (M,K), B (2F,K)");
+  TORCH_CHECK(b.size(1) == k && k % 128 == 0, "K=", k, " must be a multiple of 128");
+  TORCH_CHECK(n_full % Config::kTileN == 0, "2F must be a multiple of the tile width");
+  const int kb = k / 128, ng = n / 128;
+  TORCH_CHECK(scale_a.scalar_type() == at::kFloat && scale_a.dim() == 2 &&
+              scale_a.size(0) == m && scale_a.size(1) == kb && scale_a.is_contiguous(),
+              "scale_a must be a contiguous float32 (M, K/128) tensor");
+  TORCH_CHECK(scale_b.scalar_type() == at::kFloat && scale_b.dim() == 2 &&
+              scale_b.size(0) == n_full / 128 && scale_b.size(1) == kb && scale_b.is_contiguous(),
+              "scale_b must be a contiguous float32 (2F/128, K/128) tensor");
+  TORCH_CHECK(act.scalar_type() == at::kFloat8_e4m3fn && act.size(0) == m && act.size(1) == n &&
+              act.is_contiguous(), "act must be a contiguous float8_e4m3fn (M,F) tensor");
+  TORCH_CHECK(act_scale.scalar_type() == at::kFloat && act_scale.dim() == 2 &&
+              act_scale.size(0) == m && act_scale.size(1) == ng && act_scale.is_contiguous(),
+              "act_scale must be a contiguous float32 (M, F/128) tensor");
+
+  auto kern = gemm_fp8_blockwise_tn<Config, false, true, true>;
+  ensure_smem_cap<Config, gemm_fp8_blockwise_tn<Config, false, true, true>, Config::kShmSize2>();
+  const int n_blocks = n / Config::kTileN, m_blocks = (m + Config::kTileM - 1) / Config::kTileM;
+  const int m_fast = prefer_m_fast(m, n, k, Config::kTileM, Config::kTileN);
+  dim3 grid(m_fast ? m_blocks : n_blocks, m_fast ? n_blocks : m_blocks);
+  kern<<<grid, dim3(Config::kThreadNum), Config::kShmSize2, c10::cuda::getCurrentCUDAStream()>>>(
       /*Dptr=*/nullptr, a.data_ptr(), b.data_ptr(), scale_a.data_ptr<float>(),
       scale_b.data_ptr<float>(), m, n, k, m_fast,
       /*row_map=*/nullptr, /*expert_ids=*/nullptr, /*a_rows=*/m,
