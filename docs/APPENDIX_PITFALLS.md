@@ -42,7 +42,7 @@
 | 给已接近寄存器上限的 kernel 加"省算力"的缓存 | blockwise 128×192 本就 255 regs + 72B spill；scale 去重再吃 ~20 regs，省下的乘法抵不过多出来的 spill | 加缓存前先量 `regs`/`lmem`（`tile_table.hpp` 的 `base_attrs`）；已 spill 的 tile 只能减寄存器不能加 | 1024×3072×3072 冷态 1.22× → 1.14×，已回滚 |
 | 杀掉编译中的进程 | torch 的 `cpp_extension.load` 用 `build_dir/lock` 做互斥，进程被 kill 时锁不会释放；此后每次 load 都**无声挂起**（无输出、无超时），看起来像编译很慢 | 杀完顺手 `rm -f <build_dir>/lock <build_dir>/.ninja_lock`；`build_dir` 由 `ops.py` 指定为仓内 `build/`，清 `~/.cache/torch_extensions` 无效 | 两个进程各挂 13 分钟，日志 0 字节 |
 | 用计时验证一个确定性的选择 | 分发选中哪个 tile 是 (M,N) 的确定函数；拿它与**上一轮**的 forced-tile 计时比，被 4-15% 跨轮漂移淹没——tile 完全没变的那个 shape 同样"慢 11%" | 直接问选择器：`ops.fp8_tile_choice(M, N, blockwise)` 返回 `{id, TM, TN, kTileK, kStage}`，并用它写断言测试 | 8 个 shape 全被误标 MISMATCH |
-| `pgrep -f <script>` 判存活 | 模式串同时匹配到自己那条 `remote-cli job exec ... pgrep -f <script>` 命令行，恒返回 ≥1 | 用 `pgrep -f` 时排除自身，或改判日志尾部的完成标记 | 监控连报两次假 done |
+| `pgrep -f <script>` 判存活 | 模式串同时匹配到自己那条远程 `exec ... pgrep -f <script>` 命令行，恒返回 ≥1 | 用 `pgrep -f` 时排除自身，或改判日志尾部的完成标记 | 监控连报两次假 done |
 | 后台任务把 stderr 丢进 `/dev/null` | 崩溃时日志文件已被 `open(...,'w')` 建出来但 0 字节，与"还在编译"完全同形 | 脚本自身 `try/except` 把 traceback 写进同一个日志 | 排查绕了两轮 |
 | 把占用率当吞吐倍数（`waves = CTA/(SM×occ)`） | 同 SM 上并存的 CTA 共用 tensor core，occ 买的是延迟遮蔽不是两倍吞吐；写进分母后"占用率高"反成扣分项，且窄 tile 翻倍的 CTA 数被 occ 精确抵消 → 候选全平票 | 轮数只除 SM 数；占用率不进打分。实测 M=16 由此选错 tile 慢 **4.03×** | `grid_sweep.csv`，`tile_cost()` |
 | 用启发式绕过缺项的打分函数 | "最宽优先 + 空转才让路"治住了大 M，但它只是把"窄 tile 多读操作数"硬编码成顺序偏好；病因还在，换个区间就复发 | 把缺的项写进代价（流量项、promotion 项），argmin 直接可用，启发式随之删除 | 定律 1 改写前后 |

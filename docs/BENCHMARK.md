@@ -8,10 +8,10 @@
 | 实测频率 | 满载 2295 MHz SM / 9000 MHz mem，57 °C（未撞温度墙） |
 | 驱动 / CUDA | 535.230.02 / nvcc 12.9 V12.9.86 |
 | PyTorch | 2.11.0+cu129，Triton 3.6.0 |
-| 容器 | cluster job `l40s-bench-container`（独占 1 卡，测时 GPU 0% / 0 MiB） |
-| CUTLASS | 3.5.0（评估时 vendored 的版本）、4.2.0.0（PyPI wheel）、**4.7.1**（仓库现在的 submodule，commit `dc6d392`）三套对照 |
+| 容器 | 单卡独占 L40S 容器环境（测时 GPU 0% / 0 MiB） |
+| CUTLASS | 3.5.0（评估时 vendored 的版本）、4.2.0.0（PyPI wheel）、**4.7.1**（仓库现在的 submodule）三套对照 |
 
-B2/SwiGLU 的2026-10-13测量使用 dev `l40s-dev-container`、Torch 2.8.0+cu126；
+B2/SwiGLU 的 2026-10-13 测量使用单卡 L40S 开发容器、Torch 2.8.0+cu126；
 各脚本的warmup、统计与graph/cold方式以脚本为准，不套用下列历史统一配置。
 
 ## 历史基准计时方法
@@ -286,9 +286,6 @@ python3 bench/bench_triton.py                  # Triton 对照
 python3 bench/probe_fp8.py                     # FP8 上限
 python3 bench/probe_extra.py                   # 形状边界（会崩，单独进程跑）
 ```
-
-在 cluster L40S 容器上跑（`remote-cli job exec <job> -- <cmd>`，注意 WAF 会拦管道+重定向混用，
-文件投递用 `gzip|base64` 分块，见 `bench/podpush.sh`）。
 
 ## 数据 8：tile 分发判据的全网格真值
 

@@ -41,7 +41,6 @@
 | `bench_orig.py` | 直接跑 `gemm_l40s.ops.matmul`（走 `ops.py` 的原样配置） |
 | `probe_fp8.py` | `torch._scaled_mm` 的 FP8 上限 |
 | `probe_extra.py` | 形状契约边界实证（**会触发 CUDA 崩溃，单独进程跑**） |
-| `podpush.sh` / `podpush_big.sh` | 往远程 cluster pod 投文件 |
 | `data/` | 全部原始日志，见 [data/README.md](data/README.md) |
 
 ## 跑法
@@ -63,16 +62,3 @@ python3 bench/probe_extra.py                           # 形状边界（会崩�
 计时用 `torch.cuda.Event` 取**中位数**（不是均值），warmup 20 + 计时 100 次。
 `--cold` 在每次调用前用 256 MB 缓冲冲刷 L2——L40S 的 L2 有 96 MB，
 不冲刷的话小 shape 的 A/B 全驻留，测出来是"假热"数字（冷热差可达 30%）。
-
-## 在远程 cluster L40S 容器上跑
-
-```bash
-J=<job-name>
-./bench/podpush.sh     $J bench/bench3.py /tmp/gemm/bench/bench3.py   # 小文件
-./bench/podpush_big.sh $J cutlass_inc.tgz /tmp/gemm/inc.tgz           # 大文件（20k 分块）
-remote-cli job exec $J -- "cd /tmp/gemm; export CUTLASS_DIR=...; setsid nohup python3 -u bench/bench3.py < /dev/null > /tmp/gemm/out.log 2>&1 &"
-```
-
-`remote-cli` 的 WAF 限制（踩过的坑）：管道和重定向不能同时出现；命令里不能有单引号或 `$()`；
-`base64 -d | cmd` 会被拦；20000 字符/块的 `echo -n ... > file` 能过。
-每块写独立文件再 `cat` 合并，这样命令是幂等的（remote-cli 可能重放）。
